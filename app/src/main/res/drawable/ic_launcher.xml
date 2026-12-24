@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Background rounded square -->
+    <path
+        android:fillColor="#0F5C4D"
+        android:pathData="M18,0 L90,0 Q108,0 108,18 L108,90 Q108,108 90,108 L18,108 Q0,108 0,90 L0,18 Q0,0 18,0 Z" />
+
+    <!-- Top paper feed -->
+    <path
+        android:fillColor="#E0F2F1"
+        android:pathData="M34,24 L74,24 L74,40 L34,40 Z" />
+
+    <!-- Printer body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,40 L84,40 Q88,40 88,44 L88,68 Q88,72 84,72 L76,72 L76,60 L32,60 L32,72 L24,72 Q20,72 20,68 L20,44 Q20,40 24,40 Z" />
+
+    <!-- Status indicator dot -->
+    <path
+        android:fillColor="#26A69A"
+        android:pathData="M74,47 A3,3 0 1,0 80,47 A3,3 0 1,0 74,47 Z" />
+
+    <!-- Output receipt / page -->
+    <path
+        android:fillColor="#E0F2F1"
+        android:pathData="M34,62 L74,62 L74,86 L34,86 Z" />
+
+    <!-- Printed lines -->
+    <path
+        android:fillColor="#0F5C4D"
+        android:pathData="M40,69 L68,69 L68,72 L40,72 Z M40,76 L62,76 L62,79 L40,79 Z" />
+</vector>

@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!--
+        Offline-first privacy guarantee:
+        - ZERO internet, network, ads, analytics, billing, or storage permissions.
+        - File selection uses Android Storage Access Framework (ACTION_OPEN_DOCUMENT).
+        - USB OTG access uses runtime UsbManager permission (PendingIntent.FLAG_MUTABLE).
+    -->
+
+    <!--
+        Declared required="false" so the universal APK can be sideloaded on any Android phone,
+        including OEM devices where USB OTG is toggled in Settings or FEATURE_USB_HOST is omitted.
+        USB host capability is verified at runtime and reported in the Diagnostics Log.
+    -->
+    <uses-feature
+        android:name="android.hardware.usb.host"
+        android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@drawable/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.UniversalPrint">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_device_filter" />
+        </activity>
+
+    </application>
+
+</manifest>

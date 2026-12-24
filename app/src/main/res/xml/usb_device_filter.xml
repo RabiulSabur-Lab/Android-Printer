@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    USB OTG device filter for ACTION_USB_DEVICE_ATTACHED.
+    IMPORTANT: Android requires DECIMAL integers (not 0x hex) for class, vendor-id, and product-id.
+-->
+<resources>
+    <!-- Standard USB Printer Class (0x07 = 7): covers compliant HP, Canon, Epson, Brother, Samsung, thermal, etc. -->
+    <usb-device class="7" />
+
+    <!--
+        Extensible Vendor ID (VID) entries for printers/thermal controllers that expose
+        Vendor-Specific (255) or USB-to-Serial interfaces instead of Printer Class 7.
+        Add specific vendor-id / product-id pairs below (in DECIMAL) as needed.
+    -->
+
+    <!-- Epson (0x04B8 = 1208) -->
+    <usb-device vendor-id="1208" />
+
+    <!-- HP (0x03F0 = 1008) -->
+    <usb-device vendor-id="1008" />
+
+    <!-- Canon (0x04A9 = 1193) -->
+    <usb-device vendor-id="1193" />
+
+    <!-- Brother (0x04F9 = 1273) -->
+    <usb-device vendor-id="1273" />
+
+    <!-- Star Micronics (0x0519 = 1305) -->
+    <usb-device vendor-id="1305" />
+
+    <!-- Bixolon (0x1504 = 5380) -->
+    <usb-device vendor-id="5380" />
+
+    <!-- Common 58mm / 80mm ESC/POS thermal printer chipsets -->
+    <!-- STMicroelectronics (0x0483 = 1155) -->
+    <usb-device vendor-id="1155" />
+    <!-- Winbond / Nuvoton / Rongta / Xprinter (0x0416 = 1046) -->
+    <usb-device vendor-id="1046" />
+    <!-- QinHeng / WinChipHead CH34x / Xprinter (0x1A86 = 6790) -->
+    <usb-device vendor-id="6790" />
+    <!-- Generic 58mm thermal / ICS Advent (0x0FE6 = 4070) -->
+    <usb-device vendor-id="4070" />
+    <!-- Prolific USB-Serial / thermal bridge (0x067B = 1659) -->
+    <usb-device vendor-id="1659" />
+    <!-- Silicon Labs CP210x (0x10C4 = 4292) -->
+    <usb-device vendor-id="4292" />
+    <!-- FTDI (0x0403 = 1027) -->
+    <usb-device vendor-id="1027" />
+
+    <!--
+        Example: add an exact VID + PID pair (use decimal values shown in Diagnostics Log):
+        <usb-device vendor-id="1208" product-id="514" />
+    -->
+</resources>
