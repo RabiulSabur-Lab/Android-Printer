@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Pure VectorDrawable adaptive icon foreground converted from printer_icon.svg.
+    Scaled (0.90) and centered at (54, 54) within the 66dp adaptive safe zone on a 108dp canvas.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <group
+        android:scaleX="0.90"
+        android:scaleY="0.90"
+        android:translateX="13.02"
+        android:translateY="12.43">
+
+        <!-- Printer body -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M74.364,61.958c0,1.262-1.022,2.284-2.284,2.284H18.988c-1.261,0-2.284-1.022-2.284-2.284V38.552c0-1.261,1.022-2.284,2.284-2.284H72.08c1.262,0,2.284,1.023,2.284,2.284V61.958z" />
+
+        <!-- Top paper sheet -->
+        <path
+            android:fillColor="#00AEEF"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="1.2"
+            android:pathData="M66.181,43.69c0,1.261-0.736,2.284-1.646,2.284H26.249c-0.91,0-1.647-1.022-1.647-2.284V20.284c0-1.261,0.737-2.284,1.647-2.284h38.285c0.91,0,1.646,1.022,1.646,2.284V43.69z" />
+
+        <!-- Lower output tray slot -->
+        <path
+            android:fillColor="#00AEEF"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="1.2"
+            android:pathData="M68.94,64.166c0,0.725-0.862,1.313-1.926,1.313H22.246c-1.063,0-1.926-0.589-1.926-1.313V50.712c0-0.725,0.862-1.313,1.926-1.313h44.769c1.063,0,1.926,0.588,1.926,1.313V64.166z" />
+
+        <!-- Bottom printed page -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M62.755,72.884c0,0.823-0.631,1.491-1.409,1.491H28.58c-0.778,0-1.409-0.668-1.409-1.491V57.599c0-0.823,0.631-1.492,1.409-1.492h32.766c0.778,0,1.409,0.669,1.409,1.492V72.884z" />
+
+        <!-- Document lines on top paper -->
+        <path
+            android:strokeColor="#FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeWidth="1.2"
+            android:pathData="M31.155,26.849 L59.628,26.849 M31.155,33.128 L59.628,33.128 M31.155,39.408 L59.628,39.408" />
+    </group>
+</vector>
