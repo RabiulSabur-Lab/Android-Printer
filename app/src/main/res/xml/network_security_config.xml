@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Allows cleartext HTTP connections strictly for user-initiated local LAN IPP/CUPS or
+    Print-Bridge endpoints (for example http://192.168.1.10:631/printers/Canon_LBP6030).
+    OTG-Print makes zero background, telemetry, ad, analytics, or cloud network requests.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

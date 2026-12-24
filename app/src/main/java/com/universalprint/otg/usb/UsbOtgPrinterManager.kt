@@ -27,6 +27,29 @@ import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+enum class PrinterProtocolKind {
+    CANON_CAPT_UFR2_HOST_BASED,
+    STANDARD_OR_UNKNOWN
+}
+
+data class KnownPrinterProfile(
+    val vendorId: Int,
+    val productId: Int,
+    val modelName: String,
+    val protocolKind: PrinterProtocolKind,
+    val protocolSummary: String,
+    val requiresHostDriver: Boolean
+)
+
+enum class TransferOutcome {
+    USB_BYTES_DELIVERED_ONLY,
+    USB_TRANSFER_BLOCKED_HOST_BASED,
+    USB_TRANSFER_FAILED,
+    BRIDGE_JOB_ACCEPTED,
+    BRIDGE_FAILED
+}
 
 data class UsbEndpointInfo(
     val address: Int,
@@ -38,6 +61,10 @@ data class UsbEndpointInfo(
     val isBulkOut: Boolean
         get() = type == UsbConstants.USB_ENDPOINT_XFER_BULK &&
             direction == UsbConstants.USB_DIR_OUT
+
+    val isBulkIn: Boolean
+        get() = type == UsbConstants.USB_ENDPOINT_XFER_BULK &&
+            direction == UsbConstants.USB_DIR_IN
 
     val addressHex: String
         get() = String.format(Locale.US, "0x%02X", address)
@@ -75,11 +102,14 @@ data class UsbInterfaceInfo(
     val bulkOutEndpoints: List<UsbEndpointInfo>
         get() = endpoints.filter { it.isBulkOut }
 
+    val bulkInEndpoints: List<UsbEndpointInfo>
+        get() = endpoints.filter { it.isBulkIn }
+
     val classLabel: String
         get() = UsbOtgPrinterManager.usbClassName(interfaceClass)
 }
 
-data class BulkOutTarget(
+data class BulkEndpointTarget(
     val interfaceIndex: Int,
     val interfaceId: Int,
     val interfaceClass: Int,
@@ -103,7 +133,10 @@ data class UsbPrinterDeviceInfo(
     val deviceProtocol: Int,
     val hasPermission: Boolean,
     val interfaces: List<UsbInterfaceInfo>,
-    val bulkOutTargets: List<BulkOutTarget>
+    val bulkOutTargets: List<BulkEndpointTarget>,
+    val bulkInTargets: List<BulkEndpointTarget>,
+    val knownProfile: KnownPrinterProfile?,
+    val ieee1284DeviceId: String?
 ) {
     val vidHex: String
         get() = String.format(Locale.US, "0x%04X", vendorId)
@@ -115,11 +148,39 @@ data class UsbPrinterDeviceInfo(
         get() = deviceClass == UsbConstants.USB_CLASS_PRINTER ||
             interfaces.any { it.isPrinterClass }
 
-    val preferredBulkOut: BulkOutTarget?
+    val preferredBulkOut: BulkEndpointTarget?
         get() = bulkOutTargets.firstOrNull { it.isPrinterClass } ?: bulkOutTargets.firstOrNull()
+
+    val preferredBulkIn: BulkEndpointTarget?
+        get() {
+            val outTarget = preferredBulkOut
+            if (outTarget != null) {
+                bulkInTargets.firstOrNull { it.interfaceIndex == outTarget.interfaceIndex }
+                    ?.let { return it }
+            }
+            return bulkInTargets.firstOrNull { it.isPrinterClass } ?: bulkInTargets.firstOrNull()
+        }
+
+    val isCanonHostBased: Boolean
+        get() {
+            if (knownProfile?.requiresHostDriver == true) return true
+            if (vendorId == UsbOtgPrinterManager.CANON_VID && ieee1284DeviceId != null) {
+                val upper = ieee1284DeviceId.uppercase(Locale.US)
+                val looksCaptOrUfr = upper.contains("CAPT") ||
+                    upper.contains("LIPSLX") ||
+                    upper.contains("CPCA") ||
+                    upper.contains("UFR")
+                val hasStandardPdl = upper.contains("PDF") ||
+                    upper.contains("PCL") ||
+                    upper.contains("POSTSCRIPT")
+                if (looksCaptOrUfr && !hasStandardPdl) return true
+            }
+            return false
+        }
 
     val displayTitle: String
         get() {
+            knownProfile?.let { return it.modelName }
             val label = listOfNotNull(
                 manufacturerName?.trim()?.takeIf { it.isNotEmpty() },
                 productName?.trim()?.takeIf { it.isNotEmpty() }
@@ -128,19 +189,36 @@ data class UsbPrinterDeviceInfo(
         }
 }
 
+data class UsbProbeResult(
+    val success: Boolean,
+    val ieee1284DeviceId: String?,
+    val portStatusByte: Int?,
+    val portStatusSummary: String?,
+    val bulkInBytesRead: Int,
+    val bulkInHexPreview: String?,
+    val message: String
+)
+
 data class TransferResult(
     val success: Boolean,
     val bytesSent: Int,
     val totalBytes: Int,
     val chunksSent: Int,
     val elapsedMs: Long,
-    val message: String
+    val message: String,
+    val outcome: TransferOutcome = if (success) {
+        TransferOutcome.USB_BYTES_DELIVERED_ONLY
+    } else {
+        TransferOutcome.USB_TRANSFER_FAILED
+    },
+    val bulkInBytesRead: Int = 0
 )
 
 /**
- * Offline USB OTG Host manager for discovering USB printers, requesting runtime permission
- * via PendingIntent.FLAG_MUTABLE, handling ACTION_USB_DEVICE_ATTACHED, and performing
- * chunked bulk-out transfers with timeout & diagnostics logging.
+ * Offline USB OTG Host manager for discovering USB printers (including Canon LBP6030/6030B/6018L
+ * VID 0x04A9 / PID 0x2795), requesting runtime permission via PendingIntent.FLAG_MUTABLE,
+ * probing IEEE 1284 Device ID + Port Status + Bulk-IN replies, and running chunked bulk-out
+ * transfers with clear transport-vs-job diagnostics.
  */
 class UsbOtgPrinterManager(private val context: Context) {
 
@@ -152,6 +230,8 @@ class UsbOtgPrinterManager(private val context: Context) {
         appContext.packageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST)
 
     private val permissionAction: String = "${appContext.packageName}.ACTION_USB_PERMISSION"
+
+    private val ieee1284Cache = ConcurrentHashMap<String, String>()
 
     private val _devices = MutableStateFlow<List<UsbPrinterDeviceInfo>>(emptyList())
     val devices: StateFlow<List<UsbPrinterDeviceInfo>> = _devices.asStateFlow()
@@ -216,6 +296,7 @@ class UsbOtgPrinterManager(private val context: Context) {
                         UsbDevice::class.java
                     )
                     if (device != null) {
+                        ieee1284Cache.remove(device.deviceName)
                         val vidHex = String.format(Locale.US, "0x%04X", device.vendorId)
                         val pidHex = String.format(Locale.US, "0x%04X", device.productId)
                         appendLog("USB DETACHED: ${device.deviceName} ($vidHex:$pidHex)")
@@ -230,7 +311,7 @@ class UsbOtgPrinterManager(private val context: Context) {
 
     init {
         val abis = Build.SUPPORTED_ABIS.joinToString(", ")
-        appendLog("OTG-Print started (100% offline, zero telemetry)")
+        appendLog("OTG-Print started (100% free, zero ads/telemetry)")
         appendLog("Device: ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) | ABIs: $abis")
         appendLog("USB Host feature (FEATURE_USB_HOST): $hasUsbHostFeature")
         if (!hasUsbHostFeature) {
@@ -265,10 +346,6 @@ class UsbOtgPrinterManager(private val context: Context) {
         isReceiverRegistered = false
     }
 
-    /**
-     * Call from MainActivity.onCreate() and MainActivity.onNewIntent() to handle
-     * ACTION_USB_DEVICE_ATTACHED intents delivered directly to the Activity.
-     */
     fun handleAttachedIntent(intent: Intent?) {
         if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
         val device = IntentCompat.getParcelableExtra(
@@ -283,7 +360,12 @@ class UsbOtgPrinterManager(private val context: Context) {
         if (device != null) {
             val vidHex = String.format(Locale.US, "0x%04X", device.vendorId)
             val pidHex = String.format(Locale.US, "0x%04X", device.productId)
-            appendLog("USB ATTACHED ($source): ${device.deviceName} VID=$vidHex(${device.vendorId}) PID=$pidHex(${device.productId})")
+            val known = lookupKnownPrinter(device.vendorId, device.productId)
+            val profileNote = known?.let { " -> ${it.modelName} [${it.protocolSummary}]" } ?: ""
+            appendLog(
+                "USB ATTACHED ($source): ${device.deviceName} VID=$vidHex(${device.vendorId}) " +
+                    "PID=$pidHex(${device.productId})$profileNote"
+            )
             scanDevices(logDetails = true)
             _selectedDeviceName.value = device.deviceName
             if (!usbManager.hasPermission(device)) {
@@ -336,18 +418,19 @@ class UsbOtgPrinterManager(private val context: Context) {
                 appendLog("No USB devices detected. Check OTG adapter, printer power, and phone OTG setting.")
             } else {
                 inspected.forEachIndexed { idx, info ->
-                    val bulkSummary = if (info.bulkOutTargets.isEmpty()) {
-                        "none"
-                    } else {
-                        info.bulkOutTargets.joinToString(", ") { target ->
-                            "if#${target.interfaceId}/ep${target.endpoint.endpointNumber}(${target.endpoint.addressHex}, maxPkt=${target.endpoint.maxPacketSize})"
-                        }
-                    }
+                    val outSummary = info.bulkOutTargets.joinToString(", ") { t ->
+                        "if#${t.interfaceId}/ep${t.endpoint.endpointNumber}(${t.endpoint.addressHex},maxPkt=${t.endpoint.maxPacketSize})"
+                    }.ifEmpty { "none" }
+                    val inSummary = info.bulkInTargets.joinToString(", ") { t ->
+                        "if#${t.interfaceId}/ep${t.endpoint.endpointNumber}(${t.endpoint.addressHex},maxPkt=${t.endpoint.maxPacketSize})"
+                    }.ifEmpty { "none" }
+
                     appendLog(
                         "[${idx + 1}] ${info.deviceName} | ${info.displayTitle} | " +
                             "VID=${info.vidHex}(${info.vendorId}) PID=${info.pidHex}(${info.productId}) | " +
-                            "class=${usbClassName(info.deviceClass)} | perm=${info.hasPermission} | " +
-                            "ifaces=${info.interfaces.size} | bulkOut=[$bulkSummary]"
+                            "devClass=${usbClassName(info.deviceClass)}(${info.deviceClass}/${info.deviceSubclass}/${info.deviceProtocol}) | " +
+                            "mfg=${info.manufacturerName ?: "n/a"} prod=${info.productName ?: "n/a"} | " +
+                            "perm=${info.hasPermission} | bulkOut=[$outSummary] | bulkIn=[$inSummary]"
                     )
                     info.interfaces.forEach { iface ->
                         val epDesc = iface.endpoints.joinToString("; ") { ep ->
@@ -358,6 +441,16 @@ class UsbOtgPrinterManager(private val context: Context) {
                                 "class=${iface.classLabel}(${iface.interfaceClass}/${iface.interfaceSubclass}/${iface.interfaceProtocol}) -> $epDesc"
                         )
                     }
+                    info.ieee1284DeviceId?.let { id ->
+                        appendLog("    IEEE-1284 Device ID (cached): $id")
+                    }
+                    if (info.isCanonHostBased) {
+                        appendLog(
+                            "    NOTICE [Host-Based Printer]: ${info.displayTitle} uses Canon UFR II LT / CAPT host-based rendering. " +
+                                "Raw PDF/ESC-POS bytes sent to Bulk-Out ${info.preferredBulkOut?.endpoint?.addressHex ?: "EP"} will NOT print pages on their own. " +
+                                "Use LAN Bridge (CUPS/IPP with Canon driver) to print, or run USB Diagnostic Probe."
+                        )
+                    }
                 }
             }
         }
@@ -366,7 +459,8 @@ class UsbOtgPrinterManager(private val context: Context) {
 
     private fun inspectDevice(device: UsbDevice): UsbPrinterDeviceInfo {
         val interfaces = mutableListOf<UsbInterfaceInfo>()
-        val bulkOutTargets = mutableListOf<BulkOutTarget>()
+        val bulkOutTargets = mutableListOf<BulkEndpointTarget>()
+        val bulkInTargets = mutableListOf<BulkEndpointTarget>()
 
         for (ifaceIdx in 0 until device.interfaceCount) {
             val usbInterface: UsbInterface = device.getInterface(ifaceIdx)
@@ -384,7 +478,18 @@ class UsbOtgPrinterManager(private val context: Context) {
                 endpoints.add(epInfo)
                 if (epInfo.isBulkOut) {
                     bulkOutTargets.add(
-                        BulkOutTarget(
+                        BulkEndpointTarget(
+                            interfaceIndex = ifaceIdx,
+                            interfaceId = usbInterface.id,
+                            interfaceClass = usbInterface.interfaceClass,
+                            endpointIndex = epIdx,
+                            endpoint = epInfo
+                        )
+                    )
+                }
+                if (epInfo.isBulkIn) {
+                    bulkInTargets.add(
+                        BulkEndpointTarget(
                             interfaceIndex = ifaceIdx,
                             interfaceId = usbInterface.id,
                             interfaceClass = usbInterface.interfaceClass,
@@ -425,7 +530,10 @@ class UsbOtgPrinterManager(private val context: Context) {
             deviceProtocol = device.deviceProtocol,
             hasPermission = usbManager.hasPermission(device),
             interfaces = interfaces,
-            bulkOutTargets = bulkOutTargets
+            bulkOutTargets = bulkOutTargets,
+            bulkInTargets = bulkInTargets,
+            knownProfile = lookupKnownPrinter(device.vendorId, device.productId),
+            ieee1284DeviceId = ieee1284Cache[device.deviceName]
         )
     }
 
@@ -439,7 +547,7 @@ class UsbOtgPrinterManager(private val context: Context) {
             return
         }
 
-        // Explicit Intent is required on Android 14+ (API 34/35) when using PendingIntent.FLAG_MUTABLE.
+        // Explicit Intent is required on Android 14+ (API 34/35) with PendingIntent.FLAG_MUTABLE.
         val explicitIntent = Intent(permissionAction).apply {
             setPackage(appContext.packageName)
         }
@@ -463,37 +571,188 @@ class UsbOtgPrinterManager(private val context: Context) {
         }
     }
 
+    /**
+     * Safe read-only diagnostic probe for USB Printer Class 7 devices:
+     * 1. Reads IEEE 1284 Device ID via USB Printer Class control request GET_DEVICE_ID (0xA1/0x00).
+     * 2. Reads USB Printer Port Status via GET_PORT_STATUS (0xA1/0x01).
+     * 3. Attempts a short non-blocking Bulk-IN read (e.g., EP 0x82 on Canon LBP6030).
+     */
+    suspend fun probePrinterDiagnostics(deviceInfo: UsbPrinterDeviceInfo): UsbProbeResult =
+        withContext(Dispatchers.IO) {
+            val device = deviceInfo.device
+            if (!usbManager.hasPermission(device)) {
+                val msg = "USB permission required before probing ${deviceInfo.deviceName}."
+                appendLog("PROBE ABORT: $msg")
+                return@withContext UsbProbeResult(false, null, null, null, 0, null, msg)
+            }
+            if (_isTransferring.value) {
+                val msg = "Another USB operation is already in progress."
+                appendLog("PROBE ABORT: $msg")
+                return@withContext UsbProbeResult(false, null, null, null, 0, null, msg)
+            }
+
+            val targetIfaceIndex = deviceInfo.preferredBulkOut?.interfaceIndex
+                ?: deviceInfo.preferredBulkIn?.interfaceIndex
+                ?: 0
+            if (device.interfaceCount == 0) {
+                val msg = "Device ${deviceInfo.deviceName} exposes 0 USB interfaces."
+                appendLog("PROBE FAIL: $msg")
+                return@withContext UsbProbeResult(false, null, null, null, 0, null, msg)
+            }
+
+            _isTransferring.value = true
+            var connection: UsbDeviceConnection? = null
+            var claimedInterface: UsbInterface? = null
+
+            try {
+                val usbInterface = device.getInterface(targetIfaceIndex)
+                appendLog(
+                    "PROBE START: ${deviceInfo.displayTitle} (${deviceInfo.vidHex}:${deviceInfo.pidHex}) " +
+                        "on ${deviceInfo.deviceName}, iface#${usbInterface.id} (${usbClassName(usbInterface.interfaceClass)})"
+                )
+
+                connection = usbManager.openDevice(device)
+                if (connection == null) {
+                    val msg = "openDevice() returned null for ${deviceInfo.deviceName}."
+                    appendLog("PROBE FAIL: $msg")
+                    return@withContext UsbProbeResult(false, null, null, null, 0, null, msg)
+                }
+
+                if (!connection.claimInterface(usbInterface, true)) {
+                    val msg = "claimInterface(id=${usbInterface.id}) failed."
+                    appendLog("PROBE FAIL: $msg")
+                    return@withContext UsbProbeResult(false, null, null, null, 0, null, msg)
+                }
+                claimedInterface = usbInterface
+
+                // 1. IEEE 1284 GET_DEVICE_ID (bmRequestType = 0xA1, bRequest = 0x00)
+                val deviceId = readIeee1284DeviceId(connection, usbInterface)
+                if (deviceId != null) {
+                    ieee1284Cache[deviceInfo.deviceName] = deviceId
+                    appendLog("  IEEE-1284 GET_DEVICE_ID: $deviceId")
+                } else {
+                    appendLog("  IEEE-1284 GET_DEVICE_ID: unavailable / not returned")
+                }
+
+                // 2. USB Printer Class GET_PORT_STATUS (bmRequestType = 0xA1, bRequest = 0x01)
+                val portStatus = readPortStatus(connection, usbInterface)
+                val portSummary = portStatus?.let { decodePortStatus(it) }
+                if (portStatus != null) {
+                    appendLog(
+                        "  USB GET_PORT_STATUS: 0x%02X (%s)".format(Locale.US, portStatus, portSummary)
+                    )
+                } else {
+                    appendLog("  USB GET_PORT_STATUS: unavailable / stalled")
+                }
+
+                // 3. Bulk-IN read attempt (e.g., EP 0x82 on Canon LBP6030)
+                val bulkInTarget = deviceInfo.preferredBulkIn
+                var bulkInCount = 0
+                var bulkInHex: String? = null
+                if (bulkInTarget != null && bulkInTarget.interfaceIndex == targetIfaceIndex) {
+                    val inEp = usbInterface.getEndpoint(bulkInTarget.endpointIndex)
+                    val readResult = attemptBulkInRead(connection, inEp, BULK_IN_PROBE_TIMEOUT_MS)
+                    bulkInCount = readResult.bytesRead
+                    bulkInHex = readResult.hexPreview
+                } else {
+                    appendLog("  Bulk-IN probe: no Bulk-IN endpoint on claimed interface #${usbInterface.id}")
+                }
+
+                scanDevices(logDetails = false)
+
+                val summary = buildString {
+                    append("Probe OK")
+                    if (deviceId != null) append(" | 1284 ID read")
+                    if (portSummary != null) append(" | Status: $portSummary")
+                    append(" | Bulk-IN: $bulkInCount B")
+                }
+                appendLog("PROBE DONE: $summary")
+                UsbProbeResult(
+                    success = true,
+                    ieee1284DeviceId = deviceId,
+                    portStatusByte = portStatus,
+                    portStatusSummary = portSummary,
+                    bulkInBytesRead = bulkInCount,
+                    bulkInHexPreview = bulkInHex,
+                    message = summary
+                )
+            } catch (e: Exception) {
+                val msg = "Probe error: ${e.javaClass.simpleName}: ${e.message}"
+                appendLog("PROBE ERROR: $msg")
+                UsbProbeResult(false, null, null, null, 0, null, msg)
+            } finally {
+                try {
+                    if (connection != null && claimedInterface != null) {
+                        connection.releaseInterface(claimedInterface)
+                    }
+                } catch (_: Exception) {
+                    // Ignore cleanup error
+                }
+                try {
+                    connection?.close()
+                } catch (_: Exception) {
+                    // Ignore cleanup error
+                }
+                _isTransferring.value = false
+            }
+        }
+
     suspend fun sendBulkOut(
         deviceInfo: UsbPrinterDeviceInfo,
         payload: ByteArray,
         label: String,
         chunkSize: Int = DEFAULT_CHUNK_SIZE,
-        timeoutMs: Int = DEFAULT_TIMEOUT_MS
+        timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+        allowHostBasedRawProbe: Boolean = false
     ): TransferResult = withContext(Dispatchers.IO) {
         if (payload.isEmpty()) {
             val msg = "Payload '$label' is empty (0 bytes)."
             appendLog("ABORT: $msg")
-            return@withContext TransferResult(false, 0, 0, 0, 0L, msg)
+            return@withContext TransferResult(
+                false, 0, 0, 0, 0L, msg, TransferOutcome.USB_TRANSFER_FAILED
+            )
+        }
+
+        if (deviceInfo.isCanonHostBased && !allowHostBasedRawProbe) {
+            val msg = "${deviceInfo.displayTitle} is a Canon UFR II LT / CAPT host-based printer. " +
+                "Raw PDF/ESC-POS bytes over USB cannot render pages. Use LAN Bridge (CUPS/IPP), " +
+                "or enable 'Allow raw USB diagnostic probe' under Advanced."
+            appendLog("BLOCKED [Host-Based Guard]: $msg")
+            return@withContext TransferResult(
+                success = false,
+                bytesSent = 0,
+                totalBytes = payload.size,
+                chunksSent = 0,
+                elapsedMs = 0L,
+                message = msg,
+                outcome = TransferOutcome.USB_TRANSFER_BLOCKED_HOST_BASED
+            )
         }
 
         if (_isTransferring.value) {
             val msg = "Another USB transfer is already in progress."
             appendLog("ABORT: $msg")
-            return@withContext TransferResult(false, 0, payload.size, 0, 0L, msg)
+            return@withContext TransferResult(
+                false, 0, payload.size, 0, 0L, msg, TransferOutcome.USB_TRANSFER_FAILED
+            )
         }
 
         val device = deviceInfo.device
         if (!usbManager.hasPermission(device)) {
             val msg = "USB permission not granted for ${deviceInfo.deviceName}. Tap 'Grant USB Permission' first."
             appendLog("ABORT: $msg")
-            return@withContext TransferResult(false, 0, payload.size, 0, 0L, msg)
+            return@withContext TransferResult(
+                false, 0, payload.size, 0, 0L, msg, TransferOutcome.USB_TRANSFER_FAILED
+            )
         }
 
         val target = deviceInfo.preferredBulkOut
         if (target == null) {
             val msg = "No BULK-OUT endpoint found on ${deviceInfo.deviceName} (${deviceInfo.vidHex}:${deviceInfo.pidHex})."
             appendLog("ABORT: $msg")
-            return@withContext TransferResult(false, 0, payload.size, 0, 0L, msg)
+            return@withContext TransferResult(
+                false, 0, payload.size, 0, 0L, msg, TransferOutcome.USB_TRANSFER_FAILED
+            )
         }
 
         _isTransferring.value = true
@@ -512,25 +771,35 @@ class UsbOtgPrinterManager(private val context: Context) {
             )
 
             appendLog(
-                "TX START [$label]: ${payload.size} bytes -> ${deviceInfo.deviceName} " +
-                    "(${deviceInfo.vidHex}:${deviceInfo.pidHex}), iface#${target.interfaceId} " +
-                    "(${usbClassName(target.interfaceClass)}), ep#${target.endpoint.endpointNumber} " +
-                    "(${target.endpoint.addressHex}, maxPkt=${usbEndpoint.maxPacketSize}), " +
+                "USB TX START [$label]: ${payload.size} bytes -> ${deviceInfo.displayTitle} " +
+                    "(${deviceInfo.vidHex}:${deviceInfo.pidHex}, ${deviceInfo.deviceName}), " +
+                    "iface#${target.interfaceId} (${usbClassName(target.interfaceClass)}), " +
+                    "OUT ep#${target.endpoint.endpointNumber} (${target.endpoint.addressHex}, maxPkt=${usbEndpoint.maxPacketSize}), " +
                     "chunkSize=$effectiveChunkSize, timeout=${timeoutMs}ms"
             )
+            if (deviceInfo.isCanonHostBased) {
+                appendLog(
+                    "  NOTE: Running manual raw USB diagnostic probe on host-based Canon printer. " +
+                        "USB EP acceptance does NOT mean the printer parsed or rendered a page."
+                )
+            }
 
             connection = usbManager.openDevice(device)
             if (connection == null) {
                 val msg = "UsbManager.openDevice() returned null for ${deviceInfo.deviceName}."
-                appendLog("TX FAIL: $msg")
-                return@withContext TransferResult(false, 0, payload.size, 0, elapsed(startElapsed), msg)
+                appendLog("USB TX FAIL: $msg")
+                return@withContext TransferResult(
+                    false, 0, payload.size, 0, elapsed(startElapsed), msg, TransferOutcome.USB_TRANSFER_FAILED
+                )
             }
 
             val claimed = connection.claimInterface(usbInterface, true)
             if (!claimed) {
-                val msg = "claimInterface(id=${usbInterface.id}, force=true) failed. Unplug/replug OTG cable or check if another app holds the printer."
-                appendLog("TX FAIL: $msg")
-                return@withContext TransferResult(false, 0, payload.size, 0, elapsed(startElapsed), msg)
+                val msg = "claimInterface(id=${usbInterface.id}, force=true) failed. Unplug/replug OTG cable."
+                appendLog("USB TX FAIL: $msg")
+                return@withContext TransferResult(
+                    false, 0, payload.size, 0, elapsed(startElapsed), msg, TransferOutcome.USB_TRANSFER_FAILED
+                )
             }
             claimedInterface = usbInterface
 
@@ -558,56 +827,58 @@ class UsbOtgPrinterManager(private val context: Context) {
                         zeroWriteRetries += 1
                         appendLog("  chunk retry ($zeroWriteRetries/$MAX_ZERO_WRITE_RETRIES): bulkTransfer returned 0 at offset $offset")
                         if (zeroWriteRetries >= MAX_ZERO_WRITE_RETRIES) {
-                            val msg = "bulkTransfer returned 0 bytes $MAX_ZERO_WRITE_RETRIES times in a row at offset $offset/${payload.size}."
-                            appendLog("TX FAIL: $msg")
+                            val msg = "bulkTransfer returned 0 bytes $MAX_ZERO_WRITE_RETRIES times at offset $offset/${payload.size}."
+                            appendLog("USB TX FAIL: $msg")
                             return@withContext TransferResult(
-                                success = false,
-                                bytesSent = totalSent,
-                                totalBytes = payload.size,
-                                chunksSent = chunksSent,
-                                elapsedMs = elapsed(startElapsed),
-                                message = msg
+                                false, totalSent, payload.size, chunksSent, elapsed(startElapsed), msg, TransferOutcome.USB_TRANSFER_FAILED
                             )
                         }
                         delay(50L)
                     }
 
                     else -> {
-                        val msg = "bulkTransfer failed (code=$written, likely timeout after ${timeoutMs}ms or USB stall) at offset $offset/${payload.size}."
-                        appendLog("TX FAIL: $msg")
+                        val msg = "bulkTransfer failed (code=$written, timeout=${timeoutMs}ms or USB stall) at offset $offset/${payload.size}."
+                        appendLog("USB TX FAIL: $msg")
                         return@withContext TransferResult(
-                            success = false,
-                            bytesSent = totalSent,
-                            totalBytes = payload.size,
-                            chunksSent = chunksSent,
-                            elapsedMs = elapsed(startElapsed),
-                            message = msg
+                            false, totalSent, payload.size, chunksSent, elapsed(startElapsed), msg, TransferOutcome.USB_TRANSFER_FAILED
                         )
                     }
                 }
             }
 
+            // Optional post-transfer Bulk-IN status read attempt (e.g., EP 0x82 on Canon LBP6030)
+            var bulkInRead = 0
+            val bulkInTarget = deviceInfo.preferredBulkIn
+            if (bulkInTarget != null && bulkInTarget.interfaceIndex == target.interfaceIndex) {
+                val inEp = usbInterface.getEndpoint(bulkInTarget.endpointIndex)
+                val inResult = attemptBulkInRead(connection, inEp, BULK_IN_POST_TX_TIMEOUT_MS)
+                bulkInRead = inResult.bytesRead
+            }
+
             val totalMs = elapsed(startElapsed)
-            val msg = "Sent $totalSent/${payload.size} bytes in $chunksSent chunk(s) (${totalMs}ms)."
-            appendLog("TX OK [$label]: $msg")
+            val msg = if (deviceInfo.isCanonHostBased) {
+                "USB EP ${target.endpoint.addressHex} received $totalSent/${payload.size} B ($chunksSent chunk(s), ${totalMs}ms; Bulk-IN: $bulkInRead B). " +
+                    "Transport only — NOT rendered (Canon LBP6030 needs UFR II LT / CAPT host driver)."
+            } else {
+                "USB EP ${target.endpoint.addressHex} received $totalSent/${payload.size} B ($chunksSent chunk(s), ${totalMs}ms; Bulk-IN: $bulkInRead B). " +
+                    "USB bytes sent — verify physical printer output."
+            }
+            appendLog("USB TX TRANSPORT OK [$label]: $msg")
             TransferResult(
                 success = true,
                 bytesSent = totalSent,
                 totalBytes = payload.size,
                 chunksSent = chunksSent,
                 elapsedMs = totalMs,
-                message = msg
+                message = msg,
+                outcome = TransferOutcome.USB_BYTES_DELIVERED_ONLY,
+                bulkInBytesRead = bulkInRead
             )
         } catch (e: Exception) {
             val msg = "USB transfer exception: ${e.javaClass.simpleName}: ${e.message}"
-            appendLog("TX ERROR: $msg")
+            appendLog("USB TX ERROR: $msg")
             TransferResult(
-                success = false,
-                bytesSent = totalSent,
-                totalBytes = payload.size,
-                chunksSent = chunksSent,
-                elapsedMs = elapsed(startElapsed),
-                message = msg
+                false, totalSent, payload.size, chunksSent, elapsed(startElapsed), msg, TransferOutcome.USB_TRANSFER_FAILED
             )
         } finally {
             try {
@@ -626,13 +897,95 @@ class UsbOtgPrinterManager(private val context: Context) {
         }
     }
 
+    private data class BulkInReadResult(val bytesRead: Int, val hexPreview: String?)
+
+    private fun attemptBulkInRead(
+        connection: UsbDeviceConnection,
+        inEndpoint: UsbEndpoint,
+        timeoutMs: Int
+    ): BulkInReadResult {
+        val buf = ByteArray(maxOf(inEndpoint.maxPacketSize, 64).coerceAtMost(512))
+        val rc = connection.bulkTransfer(inEndpoint, buf, buf.size, timeoutMs)
+        val epHex = String.format(Locale.US, "0x%02X", inEndpoint.address)
+        return when {
+            rc > 0 -> {
+                val slice = buf.copyOf(rc)
+                val hex = slice.take(32).joinToString(" ") { b ->
+                    String.format(Locale.US, "%02X", b.toInt() and 0xFF)
+                }
+                val ascii = slice.take(48).map { b ->
+                    val c = b.toInt() and 0xFF
+                    if (c in 32..126) c.toChar() else '.'
+                }.joinToString("")
+                appendLog("  Bulk-IN $epHex: read $rc byte(s) | hex=[$hex] | ascii=\"$ascii\"")
+                BulkInReadResult(rc, hex)
+            }
+            rc == 0 -> {
+                appendLog("  Bulk-IN $epHex: read 0 bytes (empty packet)")
+                BulkInReadResult(0, null)
+            }
+            else -> {
+                appendLog("  Bulk-IN $epHex: no reply within ${timeoutMs}ms (rc=$rc)")
+                BulkInReadResult(0, null)
+            }
+        }
+    }
+
+    private fun readIeee1284DeviceId(
+        connection: UsbDeviceConnection,
+        usbInterface: UsbInterface
+    ): String? {
+        val requestType = UsbConstants.USB_DIR_IN or UsbConstants.USB_TYPE_CLASS or USB_RECIP_INTERFACE
+        val buffer = ByteArray(1024)
+        val wIndex = (usbInterface.id shl 8) or (usbInterface.alternateSetting and 0xFF)
+        val rc = connection.controlTransfer(
+            requestType,
+            USB_PRINTER_REQ_GET_DEVICE_ID,
+            0,
+            wIndex,
+            buffer,
+            buffer.size,
+            CONTROL_TIMEOUT_MS
+        )
+        if (rc <= 2) return null
+        val declaredLen = ((buffer[0].toInt() and 0xFF) shl 8) or (buffer[1].toInt() and 0xFF)
+        val payloadLen = minOf(rc, declaredLen).coerceAtLeast(2) - 2
+        if (payloadLen <= 0) return null
+        return String(buffer, 2, payloadLen, Charsets.US_ASCII).trim('\u0000', ' ', '\r', '\n')
+            .takeIf { it.isNotEmpty() }
+    }
+
+    private fun readPortStatus(
+        connection: UsbDeviceConnection,
+        usbInterface: UsbInterface
+    ): Int? {
+        val requestType = UsbConstants.USB_DIR_IN or UsbConstants.USB_TYPE_CLASS or USB_RECIP_INTERFACE
+        val buffer = ByteArray(1)
+        val rc = connection.controlTransfer(
+            requestType,
+            USB_PRINTER_REQ_GET_PORT_STATUS,
+            0,
+            usbInterface.id,
+            buffer,
+            1,
+            CONTROL_TIMEOUT_MS
+        )
+        return if (rc == 1) buffer[0].toInt() and 0xFF else null
+    }
+
+    private fun decodePortStatus(status: Int): String {
+        val paperEmpty = (status and 0x20) != 0
+        val selected = (status and 0x10) != 0
+        val notError = (status and 0x08) != 0
+        return "online=$selected, paperEmpty=$paperEmpty, noError=$notError"
+    }
+
     fun buildEscPosTestPage(deviceInfo: UsbPrinterDeviceInfo?): ByteArray {
         val now = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         val out = ByteArrayOutputStream()
 
         // ESC @ : Initialize printer
         out.write(byteArrayOf(0x1B, 0x40))
-
         // ESC a 1 : Center align
         out.write(byteArrayOf(0x1B, 0x61, 0x01))
         // ESC E 1 : Bold ON
@@ -776,11 +1129,26 @@ class UsbOtgPrinterManager(private val context: Context) {
         sb.appendLine("FEATURE_USB_HOST: $hasUsbHostFeature")
         sb.appendLine("Detected USB Devices: ${_devices.value.size}")
         _devices.value.forEach { d ->
-            sb.appendLine("  - ${d.deviceName} | ${d.displayTitle} | VID=${d.vidHex}(${d.vendorId}) PID=${d.pidHex}(${d.productId}) | perm=${d.hasPermission}")
+            sb.appendLine(
+                "  - ${d.deviceName} | ${d.displayTitle} | VID=${d.vidHex}(${d.vendorId}) " +
+                    "PID=${d.pidHex}(${d.productId}) | perm=${d.hasPermission} | canonHostBased=${d.isCanonHostBased}"
+            )
+            d.knownProfile?.let { p ->
+                sb.appendLine("      Profile: ${p.modelName} [${p.protocolSummary}]")
+            }
+            d.ieee1284DeviceId?.let { id ->
+                sb.appendLine("      IEEE-1284: $id")
+            }
             d.interfaces.forEach { iface ->
-                sb.appendLine("      IF#${iface.id} alt=${iface.alternateSetting} class=${iface.classLabel}(${iface.interfaceClass}/${iface.interfaceSubclass}/${iface.interfaceProtocol})")
+                sb.appendLine(
+                    "      IF#${iface.id} alt=${iface.alternateSetting} " +
+                        "class=${iface.classLabel}(${iface.interfaceClass}/${iface.interfaceSubclass}/${iface.interfaceProtocol})"
+                )
                 iface.endpoints.forEach { ep ->
-                    sb.appendLine("        EP#${ep.endpointNumber} ${ep.typeLabel}-${ep.directionLabel} addr=${ep.addressHex} maxPkt=${ep.maxPacketSize}")
+                    sb.appendLine(
+                        "        EP#${ep.endpointNumber} ${ep.typeLabel}-${ep.directionLabel} " +
+                            "addr=${ep.addressHex} maxPkt=${ep.maxPacketSize}"
+                    )
                 }
             }
         }
@@ -792,11 +1160,67 @@ class UsbOtgPrinterManager(private val context: Context) {
     private fun elapsed(startMs: Long): Long = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
 
     companion object {
+        const val CANON_VID = 0x04A9 // 1193
+        const val CANON_LBP6030_PID = 0x2795 // 10133
+
         const val DEFAULT_CHUNK_SIZE = 4096
         const val MAX_CHUNK_SIZE = 16384
         const val DEFAULT_TIMEOUT_MS = 5000
+        private const val CONTROL_TIMEOUT_MS = 1500
+        private const val BULK_IN_PROBE_TIMEOUT_MS = 450
+        private const val BULK_IN_POST_TX_TIMEOUT_MS = 350
         private const val MAX_ZERO_WRITE_RETRIES = 3
         private const val MAX_LOG_LINES = 400
+
+        private const val USB_RECIP_INTERFACE = 0x01
+        private const val USB_PRINTER_REQ_GET_DEVICE_ID = 0x00
+        private const val USB_PRINTER_REQ_GET_PORT_STATUS = 0x01
+
+        private val KNOWN_PRINTERS = listOf(
+            KnownPrinterProfile(
+                vendorId = CANON_VID,
+                productId = CANON_LBP6030_PID,
+                modelName = "Canon LBP6030 / 6030B / 6018L",
+                protocolKind = PrinterProtocolKind.CANON_CAPT_UFR2_HOST_BASED,
+                protocolSummary = "Canon UFR II LT / CAPT (Host-Based GDI)",
+                requiresHostDriver = true
+            ),
+            KnownPrinterProfile(
+                vendorId = CANON_VID,
+                productId = 0x2796,
+                modelName = "Canon LBP6030w",
+                protocolKind = PrinterProtocolKind.CANON_CAPT_UFR2_HOST_BASED,
+                protocolSummary = "Canon UFR II LT / CAPT (Host-Based GDI)",
+                requiresHostDriver = true
+            ),
+            KnownPrinterProfile(
+                vendorId = CANON_VID,
+                productId = 0x271A,
+                modelName = "Canon LBP6000 / LBP6018",
+                protocolKind = PrinterProtocolKind.CANON_CAPT_UFR2_HOST_BASED,
+                protocolSummary = "Canon CAPT (Host-Based GDI)",
+                requiresHostDriver = true
+            ),
+            KnownPrinterProfile(
+                vendorId = CANON_VID,
+                productId = 0x277C,
+                modelName = "Canon LBP6020",
+                protocolKind = PrinterProtocolKind.CANON_CAPT_UFR2_HOST_BASED,
+                protocolSummary = "Canon CAPT (Host-Based GDI)",
+                requiresHostDriver = true
+            ),
+            KnownPrinterProfile(
+                vendorId = CANON_VID,
+                productId = 0x2676,
+                modelName = "Canon LBP2900",
+                protocolKind = PrinterProtocolKind.CANON_CAPT_UFR2_HOST_BASED,
+                protocolSummary = "Canon CAPT (Host-Based GDI)",
+                requiresHostDriver = true
+            )
+        )
+
+        fun lookupKnownPrinter(vendorId: Int, productId: Int): KnownPrinterProfile? =
+            KNOWN_PRINTERS.firstOrNull { it.vendorId == vendorId && it.productId == productId }
 
         fun usbClassName(usbClass: Int): String = when (usbClass) {
             UsbConstants.USB_CLASS_PER_INTERFACE -> "PER_INTERFACE(0)"
