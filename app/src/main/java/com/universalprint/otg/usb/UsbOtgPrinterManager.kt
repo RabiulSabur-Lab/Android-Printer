@@ -230,7 +230,7 @@ class UsbOtgPrinterManager(private val context: Context) {
 
     init {
         val abis = Build.SUPPORTED_ABIS.joinToString(", ")
-        appendLog("Universal Print OTG started (100% offline, zero telemetry)")
+        appendLog("OTG-Print started (100% offline, zero telemetry)")
         appendLog("Device: ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) | ABIs: $abis")
         appendLog("USB Host feature (FEATURE_USB_HOST): $hasUsbHostFeature")
         if (!hasUsbHostFeature) {
@@ -637,7 +637,7 @@ class UsbOtgPrinterManager(private val context: Context) {
         out.write(byteArrayOf(0x1B, 0x61, 0x01))
         // ESC E 1 : Bold ON
         out.write(byteArrayOf(0x1B, 0x45, 0x01))
-        out.write("UNIVERSAL PRINT OTG\n".toByteArray(Charsets.US_ASCII))
+        out.write("OTG-PRINT\n".toByteArray(Charsets.US_ASCII))
         // ESC E 0 : Bold OFF
         out.write(byteArrayOf(0x1B, 0x45, 0x00))
         out.write("100% Free | Offline | Ad-Free\n".toByteArray(Charsets.US_ASCII))
@@ -770,7 +770,7 @@ class UsbOtgPrinterManager(private val context: Context) {
 
     fun buildDiagnosticsReport(): String {
         val sb = StringBuilder()
-        sb.appendLine("=== Universal Print OTG Diagnostics ===")
+        sb.appendLine("=== OTG-Print Diagnostics ===")
         sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
         sb.appendLine("ABIs: ${Build.SUPPORTED_ABIS.joinToString(", ")}")
         sb.appendLine("FEATURE_USB_HOST: $hasUsbHostFeature")

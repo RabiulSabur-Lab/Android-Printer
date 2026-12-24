@@ -87,33 +87,33 @@ class MainActivity : ComponentActivity() {
 }
 
 private val LightColorScheme = lightColorScheme(
-    primary = Color(0xFF0F5C4D),
+    primary = Color(0xFF0077A8),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFA7F2DE),
-    onPrimaryContainer = Color(0xFF00201A),
-    secondary = Color(0xFF4A635D),
+    primaryContainer = Color(0xFFCDEEFF),
+    onPrimaryContainer = Color(0xFF001F2E),
+    secondary = Color(0xFF4C616B),
     onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFCDE8E0),
-    onSecondaryContainer = Color(0xFF06201B),
-    tertiary = Color(0xFF436278),
+    secondaryContainer = Color(0xFFCFE6F2),
+    onSecondaryContainer = Color(0xFF071E27),
+    tertiary = Color(0xFF00AEEF),
     onTertiary = Color(0xFFFFFFFF),
-    tertiaryContainer = Color(0xFFC8E6FF),
-    onTertiaryContainer = Color(0xFF001E2E)
+    tertiaryContainer = Color(0xFFD4F2FF),
+    onTertiaryContainer = Color(0xFF001F2A)
 )
 
 private val DarkColorScheme = darkColorScheme(
-    primary = Color(0xFF8CD5C2),
-    onPrimary = Color(0xFF00382E),
-    primaryContainer = Color(0xFF005143),
-    onPrimaryContainer = Color(0xFFA7F2DE),
-    secondary = Color(0xFFB1CCC4),
-    onSecondary = Color(0xFF1C352F),
-    secondaryContainer = Color(0xFF334B45),
-    onSecondaryContainer = Color(0xFFCDE8E0),
-    tertiary = Color(0xFFABCBE3),
-    onTertiary = Color(0xFF113348),
-    tertiaryContainer = Color(0xFF2B4A5F),
-    onTertiaryContainer = Color(0xFFC8E6FF)
+    primary = Color(0xFF7FD0FF),
+    onPrimary = Color(0xFF00354C),
+    primaryContainer = Color(0xFF004D6D),
+    onPrimaryContainer = Color(0xFFCDEEFF),
+    secondary = Color(0xFFB3CAD5),
+    onSecondary = Color(0xFF1E333C),
+    secondaryContainer = Color(0xFF354A53),
+    onSecondaryContainer = Color(0xFFCFE6F2),
+    tertiary = Color(0xFF79D4FF),
+    onTertiary = Color(0xFF003549),
+    tertiaryContainer = Color(0xFF004D68),
+    onTertiaryContainer = Color(0xFFD4F2FF)
 )
 
 @Composable

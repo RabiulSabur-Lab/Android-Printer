@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   build-debug-apk:
-    name: Assemble Debug APK (Universal ABI)
+    name: Assemble OTG-Print.apk (Universal ABI)
     runs-on: ubuntu-latest
 
     steps:
@@ -36,10 +36,14 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace
 
-      - name: Upload app-debug.apk artifact
+      - name: Prepare OTG-Print.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/OTG-Print.apk
+
+      - name: Upload OTG-Print.apk artifact
         uses: actions/upload-artifact@v7
         with:
-          name: universal-print-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: OTG-Print.apk
+          path: app/build/outputs/apk/debug/OTG-Print.apk
+          archive: false
           if-no-files-found: error
           retention-days: 30
