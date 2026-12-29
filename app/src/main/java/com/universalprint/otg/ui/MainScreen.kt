@@ -97,6 +97,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.universalprint.otg.R
+import com.universalprint.otg.usb.ExperimentalHandshakeResult
 import com.universalprint.otg.usb.LogCategory
 import com.universalprint.otg.usb.LogSeverity
 import com.universalprint.otg.usb.TransferOutcome
@@ -175,6 +176,9 @@ private data class UiStrings(
     val canonPrintBlockedHint: String,
     val advancedToggle: String,
     val probeUsbButton: String,
+    val experimentalHandshakeToggle: String,
+    val experimentalHandshakeNote: String,
+    val runExperimentalHandshakeButton: String,
     val allowHostRawProbeLabel: String,
     val sendPickedFileRawDiagnostic: String,
     val sendEscPosTest: String,
@@ -229,6 +233,9 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         canonPrintBlockedHint = "Canon LBP6030/6030B/6018L (CAPT/UFR-II-LT) cannot print directly over Android USB OTG without a host driver. Use Advanced for IEEE 1284 / Bulk-IN diagnostics.",
         advancedToggle = "Advanced / Raw ESC-POS",
         probeUsbButton = "Probe USB (1284 + Bulk-IN)",
+        experimentalHandshakeToggle = "Experimental CAPT / UFR-II-LT handshake probe (LBP6030)",
+        experimentalHandshakeNote = "Opt-in diagnostic only: sends safe CAPT/PJL inquiry frames on EP 0x01, logs full hex replies from EP 0x82 under [PROBE], and reports honest failure if hostless framing is not accepted.",
+        runExperimentalHandshakeButton = "Run CAPT / UFR-II-LT Handshake Probe",
         allowHostRawProbeLabel = "Allow raw USB diagnostic probe on host-based printer",
         sendPickedFileRawDiagnostic = "Send Selected File Raw Bytes (Diagnostic)",
         sendEscPosTest = "Send ESC/POS Test Page",
@@ -282,6 +289,9 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         canonPrintBlockedHint = "Canon LBP6030/6030B/6018L (CAPT/UFR-II-LT) হোস্ট ড্রাইভার ছাড়া সরাসরি Android USB OTG তে প্রিন্ট করতে পারে না। IEEE 1284 / Bulk-IN ডায়াগনস্টিকের জন্য Advanced খুলুন।",
         advancedToggle = "অ্যাডভান্সড / Raw ESC-POS",
         probeUsbButton = "USB প্রোব (1284 + Bulk-IN)",
+        experimentalHandshakeToggle = "এক্সপেরিমেন্টাল CAPT / UFR-II-LT হ্যান্ডশেক প্রোব (LBP6030)",
+        experimentalHandshakeNote = "শুধুমাত্র ডায়াগনস্টিক: EP 0x01 এ নিরাপদ CAPT/PJL ইনকোয়ারি পাঠায়, EP 0x82 এর পূর্ণ হেক্স উত্তর [PROBE] লগে লেখে এবং হোস্টলেস ফ্রেমিং ব্যর্থ হলে স্পষ্টভাবে জানায়।",
+        runExperimentalHandshakeButton = "CAPT / UFR-II-LT হ্যান্ডশেক প্রোব চালান",
         allowHostRawProbeLabel = "হোস্ট-ভিত্তিক প্রিন্টারে raw USB ডায়াগনস্টিক প্রোব অনুমতি দিন",
         sendPickedFileRawDiagnostic = "নির্বাচিত ফাইলের Raw Bytes পাঠান (ডায়াগনস্টিক)",
         sendEscPosTest = "ESC/POS টেস্ট পেজ পাঠান",
@@ -390,6 +400,8 @@ fun MainScreen(
     var showAdvanced by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
     var selectedLogFilter by remember { mutableStateOf(LogFilter.ALL) }
+    var allowExperimentalHandshake by remember { mutableStateOf(false) }
+    var lastHandshakeResult by remember { mutableStateOf<ExperimentalHandshakeResult?>(null) }
     var allowHostRawProbe by remember { mutableStateOf(false) }
     var isHexMode by remember { mutableStateOf(true) }
     var rawInputText by remember { mutableStateOf("1B 40 48 65 6C 6C 6F 20 4F 54 47 0A 1B 64 03") }
@@ -997,7 +1009,7 @@ fun MainScreen(
                     )
 
                     val usbReady = selectedDevice?.hasPermission == true
-                    val isHostBasedBlocked = selectedDevice?.isCanonHostBased == true && !allowHostRawProbe
+                    val isHostBasedBlocked = selectedDevice?.isCanonHostBased == true
                     val activeDoc = pickedDoc
                     val isOfficeBlockedOnPrimary = activeDoc?.isOffice == true || activeDoc?.kind == DocumentKind.OTHER
                     val canPrimaryPrint = !isTransferring && usbReady && !isHostBasedBlocked && !isOfficeBlockedOnPrimary
@@ -1188,6 +1200,106 @@ fun MainScreen(
                             }
 
                             if (selectedDevice?.isCanonHostBased == true) {
+                                // Opt-in Experimental CAPT / UFR-II-LT Handshake Probe section for Canon LBP6030 (0x04A9:0x2795)
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = strings.experimentalHandshakeToggle,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .padding(end = 8.dp)
+                                            )
+                                            Switch(
+                                                checked = allowExperimentalHandshake,
+                                                onCheckedChange = { enabled ->
+                                                    allowExperimentalHandshake = enabled
+                                                    usbManager.logWarn(
+                                                        LogCategory.PROBE,
+                                                        "Experimental CAPT/UFR-II-LT handshake probe: ${if (enabled) "ENABLED" else "DISABLED"}"
+                                                    )
+                                                }
+                                            )
+                                        }
+
+                                        AnimatedVisibility(visible = allowExperimentalHandshake) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Text(
+                                                    text = strings.experimentalHandshakeNote,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        val target = selectedDevice ?: return@OutlinedButton
+                                                        scope.launch {
+                                                            val res = usbManager.runExperimentalCanonHandshakeProbe(target)
+                                                            lastHandshakeResult = res
+                                                            snackbarHostState.showSnackbar(res.message)
+                                                        }
+                                                    },
+                                                    enabled = !isTransferring && usbReady,
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Warning,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(strings.runExperimentalHandshakeButton)
+                                                }
+
+                                                lastHandshakeResult?.let { hs ->
+                                                    Surface(
+                                                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        modifier = Modifier.fillMaxWidth()
+                                                    ) {
+                                                        Column(
+                                                            modifier = Modifier.padding(8.dp),
+                                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = hs.message,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.onErrorContainer
+                                                            )
+                                                            hs.steps.forEach { st ->
+                                                                val rxInfo = if (st.rxBytesRead > 0 && st.rxHex != null) {
+                                                                    "RX ${st.rxBytesRead}B [${st.rxHex.take(48)}]"
+                                                                } else {
+                                                                    "RX 0B"
+                                                                }
+                                                                Text(
+                                                                    text = "• ${st.stepName}: TX ${st.txBytesWritten}B → $rxInfo",
+                                                                    style = MaterialTheme.typography.labelSmall,
+                                                                    fontFamily = FontFamily.Monospace,
+                                                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,

@@ -196,6 +196,25 @@ data class UsbProbeResult(
     val message: String
 )
 
+data class ExperimentalHandshakeStep(
+    val stepName: String,
+    val txHex: String,
+    val txBytesWritten: Int,
+    val rxBytesRead: Int,
+    val rxHex: String?,
+    val rxAscii: String?
+)
+
+data class ExperimentalHandshakeResult(
+    val hostlessFramingAccepted: Boolean,
+    val ieee1284DeviceId: String?,
+    val portStatusSummary: String?,
+    val steps: List<ExperimentalHandshakeStep>,
+    val totalRxBytes: Int,
+    val elapsedMs: Long,
+    val message: String
+)
+
 data class TransferResult(
     val success: Boolean,
     val bytesSent: Int,
@@ -229,6 +248,8 @@ class UsbOtgPrinterManager(private val context: Context) {
     private val permissionAction: String = "${appContext.packageName}.ACTION_USB_PERMISSION"
 
     private val ieee1284Cache = ConcurrentHashMap<String, String>()
+    private val recentAttachTimestamps = ConcurrentHashMap<String, Long>()
+    private val attachLock = Any()
 
     private val _devices = MutableStateFlow<List<UsbPrinterDeviceInfo>>(emptyList())
     val devices: StateFlow<List<UsbPrinterDeviceInfo>> = _devices.asStateFlow()
@@ -299,7 +320,13 @@ class UsbOtgPrinterManager(private val context: Context) {
                         UsbDevice::class.java
                     )
                     if (device != null) {
+                        val devKey = usbDeviceKey(device)
                         ieee1284Cache.remove(device.deviceName)
+                        synchronized(attachLock) {
+                            recentAttachTimestamps.remove(devKey)
+                        }
+                        DiagnosticsLogStore.clearDedupKeyPrefix("usb_attach:$devKey")
+                        DiagnosticsLogStore.clearDedupKeyPrefix("usb_host_warn:$devKey")
                         val vidHex = String.format(Locale.US, "0x%04X", device.vendorId)
                         val pidHex = String.format(Locale.US, "0x%04X", device.productId)
                         logInfo(LogCategory.USB, "DETACHED: ${device.deviceName} ($vidHex:$pidHex)")
@@ -368,14 +395,36 @@ class UsbOtgPrinterManager(private val context: Context) {
 
     private fun onDeviceAttached(device: UsbDevice?, source: String) {
         if (device != null) {
+            val devKey = usbDeviceKey(device)
+            val now = SystemClock.elapsedRealtime()
+            val isDuplicateAttach = synchronized(attachLock) {
+                val prev = recentAttachTimestamps[devKey]
+                if (prev != null && (now - prev) < ATTACH_DEDUP_WINDOW_MS) {
+                    true
+                } else {
+                    recentAttachTimestamps[devKey] = now
+                    false
+                }
+            }
+
+            if (isDuplicateAttach) {
+                // Suppress duplicate BroadcastReceiver / ActivityIntent attach logs within 3s window.
+                scanDevices(logDetails = false)
+                _selectedDeviceName.value = device.deviceName
+                return
+            }
+
             val vidHex = String.format(Locale.US, "0x%04X", device.vendorId)
             val pidHex = String.format(Locale.US, "0x%04X", device.productId)
             val known = lookupKnownPrinter(device.vendorId, device.productId)
             val profileNote = known?.let { " -> ${it.modelName} [${it.protocolSummary}]" } ?: ""
-            logInfo(
-                LogCategory.USB,
-                "ATTACHED ($source): ${device.deviceName} VID=$vidHex(${device.vendorId}) " +
-                    "PID=$pidHex(${device.productId})$profileNote"
+            DiagnosticsLogStore.logDeduped(
+                severity = LogSeverity.INFO,
+                category = LogCategory.USB,
+                message = "ATTACHED ($source): ${device.deviceName} VID=$vidHex(${device.vendorId}) " +
+                    "PID=$pidHex(${device.productId})$profileNote",
+                dedupKey = "usb_attach:$devKey",
+                windowMs = ATTACH_DEDUP_WINDOW_MS
             )
             scanDevices(logDetails = true)
             _selectedDeviceName.value = device.deviceName
@@ -385,10 +434,19 @@ class UsbOtgPrinterManager(private val context: Context) {
                 logInfo(LogCategory.USB, "Permission already granted for attached device ${device.deviceName}")
             }
         } else {
-            logWarn(LogCategory.USB, "ATTACHED ($source) received with null EXTRA_DEVICE; rescanning...")
+            DiagnosticsLogStore.logDeduped(
+                severity = LogSeverity.WARN,
+                category = LogCategory.USB,
+                message = "ATTACHED ($source) received with null EXTRA_DEVICE; rescanning...",
+                dedupKey = "usb_attach:null_device",
+                windowMs = ATTACH_DEDUP_WINDOW_MS
+            )
             scanDevices(logDetails = true)
         }
     }
+
+    private fun usbDeviceKey(device: UsbDevice): String =
+        "${device.deviceName}|${device.vendorId}:${device.productId}"
 
     fun selectDevice(deviceName: String) {
         _selectedDeviceName.value = deviceName
@@ -452,12 +510,16 @@ class UsbOtgPrinterManager(private val context: Context) {
                         logInfo(LogCategory.PROBE, "Cached IEEE-1284 Device ID: $id")
                     }
                     if (info.isCanonHostBased) {
-                        logWarn(
-                            LogCategory.USB,
-                            "Host-based printer detected: ${info.displayTitle} uses Canon CAPT / UFR II LT " +
+                        val devKey = usbDeviceKey(info.device)
+                        DiagnosticsLogStore.logDeduped(
+                            severity = LogSeverity.WARN,
+                            category = LogCategory.USB,
+                            message = "Host-based printer detected: ${info.displayTitle} uses Canon CAPT / UFR II LT " +
                                 "and cannot print directly over Android USB OTG without a host driver. " +
                                 "Raw bytes sent to Bulk-Out ${info.preferredBulkOut?.endpoint?.addressHex ?: "EP"} will not render pages. " +
-                                "IEEE 1284 / Bulk-IN diagnostics remain available under Advanced."
+                                "IEEE 1284 / Bulk-IN diagnostics remain available under Advanced.",
+                            dedupKey = "usb_host_warn:$devKey",
+                            windowMs = ATTACH_DEDUP_WINDOW_MS
                         )
                     }
                 }
@@ -712,6 +774,275 @@ class UsbOtgPrinterManager(private val context: Context) {
                 _isTransferring.value = false
             }
         }
+
+    /**
+     * Explicit opt-in experimental CAPT / UFR-II-LT diagnostic handshake probe for
+     * Canon LBP6030 / 6030B / 6018L (VID 0x04A9 / PID 0x2795).
+     *
+     * Sends safe read-only protocol inquiry frames to Bulk-Out (EP 0x01), reads Bulk-IN
+     * (EP 0x82) responses with full hex + ASCII logging, and ALWAYS reports honest failure
+     * for hostless page printing (never fakes success).
+     */
+    suspend fun runExperimentalCanonHandshakeProbe(
+        deviceInfo: UsbPrinterDeviceInfo
+    ): ExperimentalHandshakeResult = withContext(Dispatchers.IO) {
+        val startElapsed = SystemClock.elapsedRealtime()
+        val device = deviceInfo.device
+
+        if (!usbManager.hasPermission(device)) {
+            val msg = "USB permission required before running experimental CAPT/UFR-II-LT probe."
+            logWarn(LogCategory.PROBE, "EXP HANDSHAKE ABORT: $msg")
+            return@withContext ExperimentalHandshakeResult(
+                hostlessFramingAccepted = false,
+                ieee1284DeviceId = deviceInfo.ieee1284DeviceId,
+                portStatusSummary = null,
+                steps = emptyList(),
+                totalRxBytes = 0,
+                elapsedMs = 0L,
+                message = msg
+            )
+        }
+        if (_isTransferring.value) {
+            val msg = "Another USB operation is already in progress."
+            logWarn(LogCategory.PROBE, "EXP HANDSHAKE ABORT: $msg")
+            return@withContext ExperimentalHandshakeResult(
+                hostlessFramingAccepted = false,
+                ieee1284DeviceId = deviceInfo.ieee1284DeviceId,
+                portStatusSummary = null,
+                steps = emptyList(),
+                totalRxBytes = 0,
+                elapsedMs = 0L,
+                message = msg
+            )
+        }
+
+        val outTarget = deviceInfo.preferredBulkOut
+        if (outTarget == null) {
+            val msg = "No Bulk-Out endpoint found on ${deviceInfo.deviceName}."
+            logError(LogCategory.PROBE, "EXP HANDSHAKE FAIL: $msg")
+            return@withContext ExperimentalHandshakeResult(
+                hostlessFramingAccepted = false,
+                ieee1284DeviceId = deviceInfo.ieee1284DeviceId,
+                portStatusSummary = null,
+                steps = emptyList(),
+                totalRxBytes = 0,
+                elapsedMs = 0L,
+                message = msg
+            )
+        }
+
+        _isTransferring.value = true
+        var connection: UsbDeviceConnection? = null
+        var claimedInterface: UsbInterface? = null
+        val executedSteps = mutableListOf<ExperimentalHandshakeStep>()
+        var totalRxBytes = 0
+        var deviceId: String? = deviceInfo.ieee1284DeviceId
+        var portSummary: String? = null
+
+        try {
+            val usbInterface = device.getInterface(outTarget.interfaceIndex)
+            val outEp = usbInterface.getEndpoint(outTarget.endpointIndex)
+            val inTarget = deviceInfo.preferredBulkIn?.takeIf { it.interfaceIndex == outTarget.interfaceIndex }
+            val inEp = inTarget?.let { usbInterface.getEndpoint(it.endpointIndex) }
+            val inEpHex = inTarget?.endpoint?.addressHex ?: "none"
+
+            logInfo(
+                LogCategory.PROBE,
+                "EXP CAPT/UFR-II-LT HANDSHAKE START: ${deviceInfo.displayTitle} " +
+                    "(${deviceInfo.vidHex}:${deviceInfo.pidHex}, ${deviceInfo.deviceName}), " +
+                    "iface#${usbInterface.id}, OUT=${outTarget.endpoint.addressHex}, " +
+                    "IN=$inEpHex"
+            )
+
+            connection = usbManager.openDevice(device)
+            if (connection == null) {
+                val msg = "openDevice() returned null for ${deviceInfo.deviceName}."
+                logError(LogCategory.PROBE, "EXP HANDSHAKE FAIL: $msg")
+                return@withContext ExperimentalHandshakeResult(
+                    false, deviceId, null, emptyList(), 0, elapsed(startElapsed), msg
+                )
+            }
+
+            if (!connection.claimInterface(usbInterface, true)) {
+                val msg = "claimInterface(id=${usbInterface.id}, force=true) failed."
+                logError(LogCategory.PROBE, "EXP HANDSHAKE FAIL: $msg")
+                return@withContext ExperimentalHandshakeResult(
+                    false, deviceId, null, emptyList(), 0, elapsed(startElapsed), msg
+                )
+            }
+            claimedInterface = usbInterface
+
+            // Baseline USB Printer Class 7 control reads
+            deviceId = readIeee1284DeviceId(connection, usbInterface)
+            if (deviceId != null) {
+                ieee1284Cache[deviceInfo.deviceName] = deviceId
+                logInfo(LogCategory.PROBE, "  [Control] IEEE-1284 GET_DEVICE_ID: $deviceId")
+            } else {
+                logWarn(LogCategory.PROBE, "  [Control] IEEE-1284 GET_DEVICE_ID: unavailable")
+            }
+
+            val portByte = readPortStatus(connection, usbInterface)
+            portSummary = portByte?.let { decodePortStatus(it) }
+            if (portByte != null) {
+                logInfo(
+                    LogCategory.PROBE,
+                    "  [Control] GET_PORT_STATUS: 0x%02X (%s)".format(Locale.US, portByte, portSummary)
+                )
+            } else {
+                logWarn(LogCategory.PROBE, "  [Control] GET_PORT_STATUS: unavailable")
+            }
+
+            // Drain any stale bytes waiting on Bulk-IN before inquiry frames
+            if (inEp != null) {
+                val drainBuf = ByteArray(maxOf(inEp.maxPacketSize, 64).coerceAtMost(512))
+                val drainRc = connection.bulkTransfer(inEp, drainBuf, drainBuf.size, 250)
+                if (drainRc > 0) {
+                    val slice = drainBuf.copyOf(drainRc)
+                    logInfo(
+                        LogCategory.PROBE,
+                        "  [Drain] Bulk-IN $inEpHex: $drainRc B | hex=[${bytesToHex(slice)}]"
+                    )
+                }
+            }
+
+            // Read-only protocol inquiry frames: CAPT status opcodes + UFR-II-LT/PJL envelope probe
+            val inquiries: List<Pair<String, ByteArray>> = listOf(
+                "CAPT_GET_EXT_STATUS" to byteArrayOf(
+                    0xA0.toByte(), 0xA0.toByte(), 0x04, 0x00
+                ),
+                "CAPT_GET_STATUS" to byteArrayOf(
+                    0xA1.toByte(), 0xA0.toByte(), 0x04, 0x00
+                ),
+                "PJL_UFR_INFO_ID" to "\u001B%-12345X@PJL INFO ID\r\n\u001B%-12345X"
+                    .toByteArray(Charsets.US_ASCII)
+            )
+
+            for ((stepName, frame) in inquiries) {
+                val txHex = bytesToHex(frame)
+                val txWritten = connection.bulkTransfer(outEp, frame, frame.size, DEFAULT_TIMEOUT_MS)
+                logInfo(
+                    LogCategory.PROBE,
+                    "  [$stepName] TX ${outTarget.endpoint.addressHex} ($txWritten/${frame.size} B): [$txHex]"
+                )
+
+                var rxCount = 0
+                var rxHex: String? = null
+                var rxAscii: String? = null
+
+                if (txWritten > 0 && inEp != null) {
+                    val rxBuf = ByteArray(512)
+                    val rxRc = connection.bulkTransfer(inEp, rxBuf, rxBuf.size, BULK_IN_HANDSHAKE_TIMEOUT_MS)
+                    if (rxRc > 0) {
+                        val rxSlice = rxBuf.copyOf(rxRc)
+                        rxCount = rxRc
+                        totalRxBytes += rxRc
+                        rxHex = bytesToHex(rxSlice, maxBytes = 256)
+                        rxAscii = bytesToPrintableAscii(rxSlice, maxChars = 160)
+                        logInfo(
+                            LogCategory.PROBE,
+                            "  [$stepName] RX $inEpHex ($rxRc B): hex=[$rxHex] | ascii=\"$rxAscii\""
+                        )
+                    } else if (rxRc == 0) {
+                        logWarn(
+                            LogCategory.PROBE,
+                            "  [$stepName] RX $inEpHex: 0 bytes (empty ZLP)"
+                        )
+                    } else {
+                        logWarn(
+                            LogCategory.PROBE,
+                            "  [$stepName] RX $inEpHex: timeout / no reply within ${BULK_IN_HANDSHAKE_TIMEOUT_MS}ms (rc=$rxRc)"
+                        )
+                    }
+                } else if (txWritten <= 0) {
+                    logError(
+                        LogCategory.PROBE,
+                        "  [$stepName] TX failed (rc=$txWritten); skipping Bulk-IN read."
+                    )
+                } else {
+                    logWarn(LogCategory.PROBE, "  [$stepName] No Bulk-IN endpoint on claimed interface.")
+                }
+
+                executedSteps.add(
+                    ExperimentalHandshakeStep(
+                        stepName = stepName,
+                        txHex = txHex,
+                        txBytesWritten = txWritten,
+                        rxBytesRead = rxCount,
+                        rxHex = rxHex,
+                        rxAscii = rxAscii
+                    )
+                )
+            }
+
+            scanDevices(logDetails = false)
+            val totalMs = elapsed(startElapsed)
+
+            // Always report honest failure for hostless printing on LBP6030 (0x04A9:0x2795).
+            val honestMessage = if (totalRxBytes > 0) {
+                "Hostless CAPT/UFR-II-LT framing NOT accepted for printing (${totalMs}ms). " +
+                    "Bulk-IN replied with $totalRxBytes B across ${executedSteps.size} probe(s) (full hex logged under [PROBE]); " +
+                    "Canon LBP6030 still requires a stateful host CAPT/UFR-II-LT raster driver."
+            } else {
+                "Experimental CAPT/UFR-II-LT handshake failed (${totalMs}ms): 0 B received on Bulk-IN across " +
+                    "${executedSteps.size} inquiry frame(s). Hostless framing is not accepted on ${deviceInfo.displayTitle} without a host driver."
+            }
+
+            logError(LogCategory.PROBE, "EXP HANDSHAKE RESULT [UNSUPPORTED]: $honestMessage")
+            ExperimentalHandshakeResult(
+                hostlessFramingAccepted = false,
+                ieee1284DeviceId = deviceId,
+                portStatusSummary = portSummary,
+                steps = executedSteps,
+                totalRxBytes = totalRxBytes,
+                elapsedMs = totalMs,
+                message = honestMessage
+            )
+        } catch (e: Exception) {
+            val msg = "Experimental handshake exception: ${e.javaClass.simpleName}: ${e.message}"
+            logError(LogCategory.PROBE, msg)
+            ExperimentalHandshakeResult(
+                hostlessFramingAccepted = false,
+                ieee1284DeviceId = deviceId,
+                portStatusSummary = portSummary,
+                steps = executedSteps,
+                totalRxBytes = totalRxBytes,
+                elapsedMs = elapsed(startElapsed),
+                message = msg
+            )
+        } finally {
+            try {
+                if (connection != null && claimedInterface != null) {
+                    connection.releaseInterface(claimedInterface)
+                }
+            } catch (_: Exception) {
+                // Ignore cleanup error
+            }
+            try {
+                connection?.close()
+            } catch (_: Exception) {
+                // Ignore cleanup error
+            }
+            _isTransferring.value = false
+        }
+    }
+
+    private fun bytesToHex(bytes: ByteArray, maxBytes: Int = bytes.size): String {
+        val count = minOf(bytes.size, maxBytes)
+        val hex = (0 until count).joinToString(" ") { idx ->
+            String.format(Locale.US, "%02X", bytes[idx].toInt() and 0xFF)
+        }
+        return if (bytes.size > maxBytes) "$hex ...(+${bytes.size - maxBytes}B)" else hex
+    }
+
+    private fun bytesToPrintableAscii(bytes: ByteArray, maxChars: Int = bytes.size): String {
+        val count = minOf(bytes.size, maxChars)
+        return buildString(count) {
+            for (idx in 0 until count) {
+                val c = bytes[idx].toInt() and 0xFF
+                append(if (c in 32..126) c.toChar() else '.')
+            }
+        }
+    }
 
     suspend fun sendBulkOut(
         deviceInfo: UsbPrinterDeviceInfo,
@@ -1195,8 +1526,10 @@ class UsbOtgPrinterManager(private val context: Context) {
         const val DEFAULT_CHUNK_SIZE = 4096
         const val MAX_CHUNK_SIZE = 16384
         const val DEFAULT_TIMEOUT_MS = 5000
+        private const val ATTACH_DEDUP_WINDOW_MS = 3000L
         private const val CONTROL_TIMEOUT_MS = 1500
         private const val BULK_IN_PROBE_TIMEOUT_MS = 450
+        private const val BULK_IN_HANDSHAKE_TIMEOUT_MS = 800
         private const val BULK_IN_POST_TX_TIMEOUT_MS = 350
         private const val MAX_ZERO_WRITE_RETRIES = 3
 

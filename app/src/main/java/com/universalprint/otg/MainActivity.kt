@@ -2,6 +2,7 @@ package com.universalprint.otg
 
 import android.content.Context
 import android.content.Intent
+import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -40,8 +41,12 @@ class MainActivity : ComponentActivity() {
         currentLanguage = loadSavedLanguage()
         usbPrinterManager = UsbOtgPrinterManager(this)
         usbPrinterManager.registerReceivers()
-        usbPrinterManager.scanDevices(logDetails = true)
-        handleIncomingIntent(intent)
+        if (intent?.action == UsbManager.ACTION_USB_DEVICE_ATTACHED) {
+            handleIncomingIntent(intent)
+        } else {
+            usbPrinterManager.scanDevices(logDetails = true)
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             UniversalPrintTheme {
