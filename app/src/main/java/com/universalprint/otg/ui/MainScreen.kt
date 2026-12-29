@@ -88,12 +88,17 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.universalprint.otg.R
+import com.universalprint.otg.usb.LogCategory
+import com.universalprint.otg.usb.LogSeverity
 import com.universalprint.otg.usb.TransferOutcome
 import com.universalprint.otg.usb.TransferResult
 import com.universalprint.otg.usb.UsbOtgPrinterManager
@@ -101,6 +106,7 @@ import com.universalprint.otg.usb.UsbPrinterDeviceInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.FileNotFoundException
 import java.util.Locale
 import android.graphics.Color as AndroidColor
 
@@ -117,6 +123,22 @@ data class IncomingSharePayload(
     val sourceAction: String,
     val receivedAtMs: Long
 )
+
+private enum class DocumentKind {
+    PDF,
+    IMAGE,
+    TEXT,
+    WORD,
+    EXCEL,
+    OTHER
+}
+
+private enum class LogFilter {
+    ALL,
+    INFO,
+    WARN,
+    ERR
+}
 
 private data class UiStrings(
     val appTitle: String,
@@ -139,18 +161,22 @@ private data class UiStrings(
     val noFileSelected: String,
     val clearFile: String,
     val sharedLoadedSnackbar: (String) -> String,
+    val officeNoteTitle: String,
+    val officeNoteBody: String,
     val renderingPreview: String,
     val pageCounter: (Int, Int) -> String,
     val printCardTitle: String,
     val printButton: String,
     val printingProgress: String,
     val printDocHint: (String) -> String,
+    val printOfficeBlockedHint: String,
     val printTestFallbackHint: String,
     val connectPrinterFirst: String,
     val canonPrintBlockedHint: String,
     val advancedToggle: String,
     val probeUsbButton: String,
     val allowHostRawProbeLabel: String,
+    val sendPickedFileRawDiagnostic: String,
     val sendEscPosTest: String,
     val hexModeLabel: String,
     val textModeLabel: String,
@@ -163,7 +189,8 @@ private data class UiStrings(
     val copyLog: String,
     val clearLog: String,
     val logCopiedSnackbar: String,
-    val emptyLogPlaceholder: String
+    val emptyLogPlaceholder: String,
+    val noMatchingLogs: String
 )
 
 private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
@@ -184,22 +211,26 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         canonNoticeTitle = "Direct Android USB OTG printing unsupported for this model",
         canonNoticeBody = "Canon LBP6030/6030B/6018L (CAPT/UFR-II-LT) cannot print directly over Android USB OTG without a host driver. Raw PDF or ESC/POS bytes sent to Bulk-Out EP 0x01 will not render pages. IEEE 1284 & Bulk-IN diagnostics remain available under Advanced.",
         documentCardTitle = "Document",
-        pickFileButton = "Pick PDF / JPG / PNG",
-        noFileSelected = "No file selected (pick via SAF or Share/Open from WhatsApp, Files, Drive).",
+        pickFileButton = "Pick PDF / Image / Text / Office",
+        noFileSelected = "No file selected (pick via SAF or Share/Open from WhatsApp, Files, Drive, Office).",
         clearFile = "Clear",
         sharedLoadedSnackbar = { name -> "Loaded: $name" },
+        officeNoteTitle = "Export to PDF for offline page preview & printing",
+        officeNoteBody = "Word (.doc/.docx) and Excel (.xls/.xlsx) files cannot be rasterized offline by Android PdfRenderer. Export to PDF first to preview and print pages. Raw/diagnostic USB transfer remains available under Advanced if needed.",
         renderingPreview = "Loading preview...",
         pageCounter = { current, total -> "Page $current / $total" },
         printCardTitle = "Print",
         printButton = "Print",
         printingProgress = "Sending...",
         printDocHint = { name -> "Ready to print via USB OTG: $name" },
+        printOfficeBlockedHint = "Office file (.doc/.docx/.xls/.xlsx) — export to PDF first for page printing, or use Advanced for raw/diagnostic send.",
         printTestFallbackHint = "No file selected — prints an ESC/POS test page over USB OTG.",
         connectPrinterFirst = "Connect and authorize a USB printer first.",
         canonPrintBlockedHint = "Canon LBP6030/6030B/6018L (CAPT/UFR-II-LT) cannot print directly over Android USB OTG without a host driver. Use Advanced for IEEE 1284 / Bulk-IN diagnostics.",
         advancedToggle = "Advanced / Raw ESC-POS",
         probeUsbButton = "Probe USB (1284 + Bulk-IN)",
         allowHostRawProbeLabel = "Allow raw USB diagnostic probe on host-based printer",
+        sendPickedFileRawDiagnostic = "Send Selected File Raw Bytes (Diagnostic)",
         sendEscPosTest = "Send ESC/POS Test Page",
         hexModeLabel = "Hex",
         textModeLabel = "Text",
@@ -212,7 +243,8 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         copyLog = "Copy",
         clearLog = "Clear",
         logCopiedSnackbar = "Diagnostics log copied to clipboard.",
-        emptyLogPlaceholder = "No log entries yet."
+        emptyLogPlaceholder = "No log entries yet.",
+        noMatchingLogs = "No log entries match this filter."
     )
 
     AppLanguage.BN -> UiStrings(
@@ -232,22 +264,26 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         canonNoticeTitle = "এই মডেলে সরাসরি Android USB OTG প্রিন্ট সমর্থিত নয়",
         canonNoticeBody = "Canon LBP6030/6030B/6018L (CAPT/UFR-II-LT) প্রিন্টারে হোস্ট ড্রাইভার ছাড়া Android USB OTG দিয়ে সরাসরি প্রিন্ট করা যায় না। Bulk-Out EP 0x01 এ raw PDF বা ESC/POS পাঠালে পেজ প্রিন্ট হবে না। Advanced সেকশন থেকে IEEE 1284 ও Bulk-IN ডায়াগনস্টিক চালানো যাবে।",
         documentCardTitle = "ডকুমেন্ট",
-        pickFileButton = "PDF / JPG / PNG বাছুন",
+        pickFileButton = "PDF / ছবি / টেক্সট / অফিস বাছুন",
         noFileSelected = "কোনো ফাইল বাছা হয়নি (SAF বা WhatsApp/Files/Drive থেকে Share/Open করুন)।",
         clearFile = "মুছুন",
         sharedLoadedSnackbar = { name -> "লোড হয়েছে: $name" },
+        officeNoteTitle = "অফলাইন পেজ প্রিভিউ ও প্রিন্টের জন্য PDF এক্সপোর্ট করুন",
+        officeNoteBody = "Word (.doc/.docx) এবং Excel (.xls/.xlsx) ফাইল Android PdfRenderer দিয়ে সরাসরি রেন্ডার হয় না। পেজ প্রিভিউ ও প্রিন্ট করতে প্রথমে PDF হিসেবে এক্সপোর্ট করুন। প্রয়োজনে Advanced থেকে raw/diagnostic ট্রান্সফার করা যাবে।",
         renderingPreview = "প্রিভিউ লোড হচ্ছে...",
         pageCounter = { current, total -> "পৃষ্ঠা $current / $total" },
         printCardTitle = "প্রিন্ট",
         printButton = "প্রিন্ট করুন",
         printingProgress = "পাঠানো হচ্ছে...",
         printDocHint = { name -> "USB OTG দিয়ে প্রিন্টের জন্য প্রস্তুত: $name" },
+        printOfficeBlockedHint = "অফিস ফাইল (.doc/.docx/.xls/.xlsx) — প্রিন্ট করতে প্রথমে PDF এক্সপোর্ট করুন, অথবা Advanced থেকে raw/diagnostic পাঠান।",
         printTestFallbackHint = "ফাইল বাছা নেই — USB OTG দিয়ে ESC/POS টেস্ট পেজ প্রিন্ট হবে।",
         connectPrinterFirst = "প্রথমে অনুমতিসহ একটি USB প্রিন্টার সংযুক্ত করুন।",
         canonPrintBlockedHint = "Canon LBP6030/6030B/6018L (CAPT/UFR-II-LT) হোস্ট ড্রাইভার ছাড়া সরাসরি Android USB OTG তে প্রিন্ট করতে পারে না। IEEE 1284 / Bulk-IN ডায়াগনস্টিকের জন্য Advanced খুলুন।",
         advancedToggle = "অ্যাডভান্সড / Raw ESC-POS",
         probeUsbButton = "USB প্রোব (1284 + Bulk-IN)",
         allowHostRawProbeLabel = "হোস্ট-ভিত্তিক প্রিন্টারে raw USB ডায়াগনস্টিক প্রোব অনুমতি দিন",
+        sendPickedFileRawDiagnostic = "নির্বাচিত ফাইলের Raw Bytes পাঠান (ডায়াগনস্টিক)",
         sendEscPosTest = "ESC/POS টেস্ট পেজ পাঠান",
         hexModeLabel = "হেক্স",
         textModeLabel = "টেক্সট",
@@ -260,32 +296,65 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         copyLog = "কপি",
         clearLog = "মুছুন",
         logCopiedSnackbar = "ডায়াগনস্টিক লগ কপি হয়েছে।",
-        emptyLogPlaceholder = "এখনো কোনো লগ নেই।"
+        emptyLogPlaceholder = "এখনো কোনো লগ নেই।",
+        noMatchingLogs = "এই ফিল্টারে কোনো লগ নেই।"
     )
 }
+
+private const val MIME_PDF = "application/pdf"
+private const val MIME_TEXT = "text/plain"
+private const val MIME_DOC = "application/msword"
+private const val MIME_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+private const val MIME_XLS = "application/vnd.ms-excel"
+private const val MIME_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+private val SUPPORTED_SAF_MIME_TYPES = arrayOf(
+    MIME_PDF,
+    "image/*",
+    MIME_TEXT,
+    MIME_DOC,
+    MIME_DOCX,
+    MIME_XLS,
+    MIME_XLSX
+)
 
 private data class PickedDocument(
     val uri: Uri?,
     val displayName: String,
     val mimeType: String,
     val sizeBytes: Long,
+    val kind: DocumentKind,
     val inlineText: String? = null
 ) {
-    val isPdf: Boolean
-        get() = mimeType.equals("application/pdf", ignoreCase = true) ||
-            displayName.endsWith(".pdf", ignoreCase = true)
+    val isPdf: Boolean get() = kind == DocumentKind.PDF
+    val isOffice: Boolean get() = kind == DocumentKind.WORD || kind == DocumentKind.EXCEL
+    val isText: Boolean get() = kind == DocumentKind.TEXT
 
-    val isText: Boolean
-        get() = inlineText != null ||
-            mimeType.startsWith("text/", ignoreCase = true) ||
-            displayName.endsWith(".txt", ignoreCase = true)
+    val shortTypeLabel: String
+        get() = when (kind) {
+            DocumentKind.PDF -> "PDF"
+            DocumentKind.IMAGE -> "Image"
+            DocumentKind.TEXT -> "Text"
+            DocumentKind.WORD -> if (displayName.endsWith(".doc", ignoreCase = true) || mimeType == MIME_DOC) {
+                "Word (.doc)"
+            } else {
+                "Word (.docx)"
+            }
+            DocumentKind.EXCEL -> if (displayName.endsWith(".xls", ignoreCase = true) || mimeType == MIME_XLS) {
+                "Excel (.xls)"
+            } else {
+                "Excel (.xlsx)"
+            }
+            DocumentKind.OTHER -> "File"
+        }
 }
 
 private data class PreviewRenderResult(
     val bitmap: Bitmap?,
     val textPreview: String?,
     val pageCount: Int,
-    val error: String?
+    val error: String?,
+    val isPermissionError: Boolean = false
 )
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -304,7 +373,7 @@ fun MainScreen(
     val devices by usbManager.devices.collectAsState()
     val selectedDeviceName by usbManager.selectedDeviceName.collectAsState()
     val isTransferring by usbManager.isTransferring.collectAsState()
-    val logs by usbManager.logs.collectAsState()
+    val logEntries by usbManager.logEntries.collectAsState()
 
     val selectedDevice: UsbPrinterDeviceInfo? = remember(devices, selectedDeviceName) {
         devices.firstOrNull { it.deviceName == selectedDeviceName } ?: devices.firstOrNull()
@@ -320,6 +389,7 @@ fun MainScreen(
 
     var showAdvanced by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
+    var selectedLogFilter by remember { mutableStateOf(LogFilter.ALL) }
     var allowHostRawProbe by remember { mutableStateOf(false) }
     var isHexMode by remember { mutableStateOf(true) }
     var rawInputText by remember { mutableStateOf("1B 40 48 65 6C 6C 6F 20 4F 54 47 0A 1B 64 03") }
@@ -329,15 +399,22 @@ fun MainScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            val doc = readPickedDocumentMetadata(context, uri, fallbackMime = null)
+            val doc = readPickedDocumentMetadata(
+                context = context,
+                uri = uri,
+                fallbackMime = null,
+                onLogWarn = { usbManager.logWarn(LogCategory.FILE, it) },
+                onLogError = { usbManager.logError(LogCategory.FILE, it) }
+            )
             pickedDoc = doc
             currentPageIndex = 0
             pdfPageCount = 0
             previewBitmap = null
             previewText = null
             previewError = null
-            usbManager.appendLog(
-                "SAF picked: ${doc.displayName} (mime=${doc.mimeType}, size=${formatBytes(doc.sizeBytes)})"
+            usbManager.logInfo(
+                LogCategory.FILE,
+                "SAF picked: ${doc.displayName} (kind=${doc.kind}, mime=${doc.mimeType}, size=${formatBytes(doc.sizeBytes)})"
             )
         }
     }
@@ -349,7 +426,9 @@ fun MainScreen(
             share.uri != null -> readPickedDocumentMetadata(
                 context = context,
                 uri = share.uri,
-                fallbackMime = share.mimeType
+                fallbackMime = share.mimeType,
+                onLogWarn = { usbManager.logWarn(LogCategory.FILE, it) },
+                onLogError = { usbManager.logError(LogCategory.FILE, it) }
             )
             !share.sharedText.isNullOrBlank() -> {
                 val textBytes = share.sharedText.toByteArray(Charsets.UTF_8)
@@ -357,8 +436,9 @@ fun MainScreen(
                 PickedDocument(
                     uri = null,
                     displayName = title,
-                    mimeType = "text/plain",
+                    mimeType = MIME_TEXT,
                     sizeBytes = textBytes.size.toLong(),
+                    kind = DocumentKind.TEXT,
                     inlineText = share.sharedText
                 )
             }
@@ -372,25 +452,72 @@ fun MainScreen(
             previewBitmap = null
             previewText = null
             previewError = null
-            usbManager.appendLog(
+            usbManager.logInfo(
+                LogCategory.FILE,
                 "Loaded from ${share.sourceAction}: ${doc.displayName} " +
-                    "(mime=${doc.mimeType}, size=${formatBytes(doc.sizeBytes)})"
+                    "(kind=${doc.kind}, mime=${doc.mimeType}, size=${formatBytes(doc.sizeBytes)})"
             )
             snackbarHostState.showSnackbar(strings.sharedLoadedSnackbar(doc.displayName))
         }
     }
 
+    // Strict PdfRenderer guard: only application/pdf invokes PdfRenderer; Office files skip cleanly.
     LaunchedEffect(pickedDoc, currentPageIndex) {
         val doc = pickedDoc ?: return@LaunchedEffect
+
+        if (doc.isOffice) {
+            isRenderingPreview = false
+            previewBitmap = null
+            previewText = null
+            pdfPageCount = 0
+            previewError = null
+            usbManager.logWarn(
+                LogCategory.FILE,
+                "Office file '${doc.displayName}' (${doc.mimeType}): skipping PdfRenderer — Export to PDF for page preview/print."
+            )
+            return@LaunchedEffect
+        }
+
+        if (doc.kind == DocumentKind.OTHER) {
+            isRenderingPreview = false
+            previewBitmap = null
+            previewText = null
+            pdfPageCount = 0
+            previewError = null
+            usbManager.logWarn(
+                LogCategory.FILE,
+                "Unsupported preview format '${doc.displayName}' (${doc.mimeType}): skipping PdfRenderer — Export to PDF for page preview/print."
+            )
+            return@LaunchedEffect
+        }
+
         isRenderingPreview = true
         previewError = null
 
         val rendered = withContext(Dispatchers.IO) {
-            when {
-                doc.isText -> renderTextPreview(context, doc)
-                doc.isPdf && doc.uri != null -> renderPdfPage(context, doc.uri, currentPageIndex)
-                doc.uri != null -> renderImagePreview(context, doc.uri)
-                else -> PreviewRenderResult(null, null, 0, "No readable source for document.")
+            when (doc.kind) {
+                DocumentKind.TEXT -> renderTextPreview(context, doc)
+                DocumentKind.PDF -> {
+                    // Double-check strict PDF guard before ever constructing PdfRenderer.
+                    if (doc.uri != null && isStrictPdfDocument(doc)) {
+                        renderPdfPage(context, doc.uri, currentPageIndex)
+                    } else {
+                        PreviewRenderResult(
+                            bitmap = null,
+                            textPreview = null,
+                            pageCount = 0,
+                            error = "Skipped PdfRenderer: file is not application/pdf."
+                        )
+                    }
+                }
+                DocumentKind.IMAGE -> {
+                    if (doc.uri != null) {
+                        renderImagePreview(context, doc.uri)
+                    } else {
+                        PreviewRenderResult(null, null, 0, "Missing image URI.")
+                    }
+                }
+                else -> PreviewRenderResult(null, null, 0, null)
             }
         }
 
@@ -400,19 +527,32 @@ fun MainScreen(
         previewError = rendered.error
         isRenderingPreview = false
 
-        if (rendered.error != null) {
-            usbManager.appendLog("Preview error (${doc.displayName}): ${rendered.error}")
-        } else if (doc.isPdf && rendered.bitmap != null) {
-            usbManager.appendLog(
-                "PdfRenderer rendered page ${currentPageIndex + 1}/${rendered.pageCount} " +
-                    "(${rendered.bitmap.width}x${rendered.bitmap.height}px)"
-            )
-        } else if (rendered.bitmap != null) {
-            usbManager.appendLog(
-                "Image preview decoded (${rendered.bitmap.width}x${rendered.bitmap.height}px)"
-            )
-        } else if (rendered.textPreview != null) {
-            usbManager.appendLog("Text preview loaded (${rendered.textPreview.length} chars)")
+        when {
+            rendered.error != null -> {
+                usbManager.logError(
+                    LogCategory.FILE,
+                    "Preview failed (${doc.displayName}): ${rendered.error}"
+                )
+            }
+            doc.isPdf && rendered.bitmap != null -> {
+                usbManager.logInfo(
+                    LogCategory.FILE,
+                    "PdfRenderer rendered page ${currentPageIndex + 1}/${rendered.pageCount} " +
+                        "(${rendered.bitmap.width}x${rendered.bitmap.height}px)"
+                )
+            }
+            rendered.bitmap != null -> {
+                usbManager.logInfo(
+                    LogCategory.FILE,
+                    "Image preview decoded (${rendered.bitmap.width}x${rendered.bitmap.height}px)"
+                )
+            }
+            rendered.textPreview != null -> {
+                usbManager.logInfo(
+                    LogCategory.FILE,
+                    "Text preview loaded (${rendered.textPreview.length} chars)"
+                )
+            }
         }
     }
 
@@ -635,11 +775,7 @@ fun MainScreen(
                     }
 
                     OutlinedButton(
-                        onClick = {
-                            safLauncher.launch(
-                                arrayOf("application/pdf", "image/jpeg", "image/png", "text/plain")
-                            )
-                        },
+                        onClick = { safLauncher.launch(SUPPORTED_SAF_MIME_TYPES) },
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(
@@ -659,124 +795,188 @@ fun MainScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     } else {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                        // File metadata block: name, size, type badge, and exact MIME type
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = doc.displayName,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = formatBytes(doc.sizeBytes),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 120.dp, max = 300.dp)
-                                .background(
-                                    color = Color(0xFFECEFF1),
-                                    shape = RoundedCornerShape(10.dp)
-                                )
-                                .padding(8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            when {
-                                isRenderingPreview -> {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        CircularProgressIndicator(modifier = Modifier.size(26.dp))
-                                        Text(
-                                            text = strings.renderingPreview,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = Color.DarkGray
-                                        )
-                                    }
-                                }
-
-                                previewError != null -> {
-                                    Text(
-                                        text = previewError ?: "",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.error
-                                    )
-                                }
-
-                                previewText != null -> {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(max = 260.dp)
-                                            .verticalScroll(rememberScrollState())
-                                            .padding(4.dp)
-                                    ) {
-                                        Text(
-                                            text = previewText ?: "",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = Color(0xFF1C242B)
-                                        )
-                                    }
-                                }
-
-                                previewBitmap != null -> {
-                                    Image(
-                                        bitmap = previewBitmap!!.asImageBitmap(),
-                                        contentDescription = doc.displayName,
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(max = 284.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        if (doc.isPdf && pdfPageCount > 0) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                IconButton(
-                                    onClick = { if (currentPageIndex > 0) currentPageIndex -= 1 },
-                                    enabled = currentPageIndex > 0 && !isRenderingPreview
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                        contentDescription = "Previous page"
+                                    Text(
+                                        text = doc.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    StatusPill(
+                                        text = doc.shortTypeLabel,
+                                        containerColor = if (doc.isOffice) {
+                                            MaterialTheme.colorScheme.tertiaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.secondaryContainer
+                                        },
+                                        contentColor = if (doc.isOffice) {
+                                            MaterialTheme.colorScheme.onTertiaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSecondaryContainer
+                                        }
                                     )
                                 }
                                 Text(
-                                    text = strings.pageCounter(currentPageIndex + 1, pdfPageCount),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Medium
+                                    text = "${formatBytes(doc.sizeBytes)} • ${doc.mimeType}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
-                                IconButton(
-                                    onClick = {
-                                        if (currentPageIndex + 1 < pdfPageCount) {
-                                            currentPageIndex += 1
-                                        }
-                                    },
-                                    enabled = (currentPageIndex + 1 < pdfPageCount) && !isRenderingPreview
+                            }
+                        }
+
+                        if (doc.isOffice || doc.kind == DocumentKind.OTHER) {
+                            // Clear offline note for Word (.doc/.docx) & Excel (.xls/.xlsx) — no PdfRenderer crash
+                            Surface(
+                                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.8f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                                        contentDescription = "Next page"
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Info,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                            tint = MaterialTheme.colorScheme.onTertiaryContainer
+                                        )
+                                        Text(
+                                            text = strings.officeNoteTitle,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                                        )
+                                    }
+                                    Text(
+                                        text = strings.officeNoteBody,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer
                                     )
+                                }
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 120.dp, max = 300.dp)
+                                    .background(
+                                        color = Color(0xFFECEFF1),
+                                        shape = RoundedCornerShape(10.dp)
+                                    )
+                                    .padding(8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                when {
+                                    isRenderingPreview -> {
+                                        Column(
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            CircularProgressIndicator(modifier = Modifier.size(26.dp))
+                                            Text(
+                                                text = strings.renderingPreview,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = Color.DarkGray
+                                            )
+                                        }
+                                    }
+
+                                    previewError != null -> {
+                                        Text(
+                                            text = previewError ?: "",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+
+                                    previewText != null -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(max = 260.dp)
+                                                .verticalScroll(rememberScrollState())
+                                                .padding(4.dp)
+                                        ) {
+                                            Text(
+                                                text = previewText ?: "",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontFamily = FontFamily.Monospace,
+                                                color = Color(0xFF1C242B)
+                                            )
+                                        }
+                                    }
+
+                                    previewBitmap != null -> {
+                                        Image(
+                                            bitmap = previewBitmap!!.asImageBitmap(),
+                                            contentDescription = doc.displayName,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(max = 284.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (doc.isPdf && pdfPageCount > 0) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    IconButton(
+                                        onClick = { if (currentPageIndex > 0) currentPageIndex -= 1 },
+                                        enabled = currentPageIndex > 0 && !isRenderingPreview
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                            contentDescription = "Previous page"
+                                        )
+                                    }
+                                    Text(
+                                        text = strings.pageCounter(currentPageIndex + 1, pdfPageCount),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            if (currentPageIndex + 1 < pdfPageCount) {
+                                                currentPageIndex += 1
+                                            }
+                                        },
+                                        enabled = (currentPageIndex + 1 < pdfPageCount) && !isRenderingPreview
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                                            contentDescription = "Next page"
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -798,8 +998,9 @@ fun MainScreen(
 
                     val usbReady = selectedDevice?.hasPermission == true
                     val isHostBasedBlocked = selectedDevice?.isCanonHostBased == true && !allowHostRawProbe
-                    val canPrimaryPrint = !isTransferring && usbReady && !isHostBasedBlocked
                     val activeDoc = pickedDoc
+                    val isOfficeBlockedOnPrimary = activeDoc?.isOffice == true || activeDoc?.kind == DocumentKind.OTHER
+                    val canPrimaryPrint = !isTransferring && usbReady && !isHostBasedBlocked && !isOfficeBlockedOnPrimary
 
                     Button(
                         onClick = {
@@ -812,33 +1013,27 @@ fun MainScreen(
                             }
                             scope.launch {
                                 val res = if (activeDoc != null) {
-                                    val bytes = withContext(Dispatchers.IO) {
-                                        when {
-                                            activeDoc.inlineText != null -> {
-                                                (activeDoc.inlineText + "\n\n\n").toByteArray(Charsets.UTF_8)
-                                            }
-                                            activeDoc.uri != null -> runCatching {
-                                                context.contentResolver.openInputStream(activeDoc.uri)
-                                                    ?.use { it.readBytes() }
-                                            }.getOrNull()
-                                            else -> null
+                                    val bytesResult = withContext(Dispatchers.IO) {
+                                        readDocumentBytesSafely(context, activeDoc)
+                                    }
+                                    bytesResult.fold(
+                                        onSuccess = { bytes ->
+                                            usbManager.sendBulkOut(
+                                                deviceInfo = target,
+                                                payload = bytes,
+                                                label = "File:${activeDoc.displayName}",
+                                                allowHostBasedRawProbe = allowHostRawProbe
+                                            )
+                                        },
+                                        onFailure = { err ->
+                                            val errMsg = err.message ?: "Failed to read selected file."
+                                            usbManager.logError(LogCategory.FILE, "Read failed (${activeDoc.displayName}): $errMsg")
+                                            TransferResult(
+                                                false, 0, 0, 0, 0L, errMsg,
+                                                TransferOutcome.USB_TRANSFER_FAILED
+                                            )
                                         }
-                                    }
-                                    if (bytes == null || bytes.isEmpty()) {
-                                        usbManager.appendLog("ERROR: Unable to read bytes from ${activeDoc.displayName}")
-                                        TransferResult(
-                                            false, 0, 0, 0, 0L,
-                                            "Failed to read selected file.",
-                                            TransferOutcome.USB_TRANSFER_FAILED
-                                        )
-                                    } else {
-                                        usbManager.sendBulkOut(
-                                            deviceInfo = target,
-                                            payload = bytes,
-                                            label = "File:${activeDoc.displayName}",
-                                            allowHostBasedRawProbe = allowHostRawProbe
-                                        )
-                                    }
+                                    )
                                 } else {
                                     val testPayload = usbManager.buildEscPosTestPage(target)
                                     usbManager.sendBulkOut(
@@ -884,6 +1079,7 @@ fun MainScreen(
                         text = when {
                             !usbReady -> strings.connectPrinterFirst
                             isHostBasedBlocked -> strings.canonPrintBlockedHint
+                            isOfficeBlockedOnPrimary -> strings.printOfficeBlockedHint
                             activeDoc != null -> strings.printDocHint(activeDoc.displayName)
                             else -> strings.printTestFallbackHint
                         },
@@ -1008,7 +1204,8 @@ fun MainScreen(
                                         checked = allowHostRawProbe,
                                         onCheckedChange = { enabled ->
                                             allowHostRawProbe = enabled
-                                            usbManager.appendLog(
+                                            usbManager.logWarn(
+                                                LogCategory.PROBE,
                                                 "Manual raw USB diagnostic probe for host-based printer: ${if (enabled) "ENABLED" else "DISABLED"}"
                                             )
                                         }
@@ -1018,6 +1215,48 @@ fun MainScreen(
 
                             val rawUsbAllowed = !isTransferring && usbReady &&
                                 (selectedDevice?.isCanonHostBased != true || allowHostRawProbe)
+
+                            // Raw diagnostic send for any selected file (including .doc/.docx/.xls/.xlsx if explicitly needed)
+                            if (activeDoc != null && isOfficeBlockedOnPrimary) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val target = selectedDevice ?: return@OutlinedButton
+                                        scope.launch {
+                                            val bytesResult = withContext(Dispatchers.IO) {
+                                                readDocumentBytesSafely(context, activeDoc)
+                                            }
+                                            val res = bytesResult.fold(
+                                                onSuccess = { bytes ->
+                                                    usbManager.logWarn(
+                                                        LogCategory.FILE,
+                                                        "Sending raw Office bytes (${activeDoc.displayName}) as manual diagnostic transfer."
+                                                    )
+                                                    usbManager.sendBulkOut(
+                                                        deviceInfo = target,
+                                                        payload = bytes,
+                                                        label = "RawFile:${activeDoc.displayName}",
+                                                        allowHostBasedRawProbe = allowHostRawProbe
+                                                    )
+                                                },
+                                                onFailure = { err ->
+                                                    val msg = err.message ?: "Failed to read file bytes."
+                                                    usbManager.logError(LogCategory.FILE, "Read failed (${activeDoc.displayName}): $msg")
+                                                    TransferResult(
+                                                        false, 0, 0, 0, 0L, msg,
+                                                        TransferOutcome.USB_TRANSFER_FAILED
+                                                    )
+                                                }
+                                            )
+                                            lastTransferResult = res
+                                            snackbarHostState.showSnackbar(res.message)
+                                        }
+                                    },
+                                    enabled = rawUsbAllowed,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(strings.sendPickedFileRawDiagnostic)
+                                }
+                            }
 
                             FilledTonalButton(
                                 onClick = {
@@ -1108,7 +1347,7 @@ fun MainScreen(
                                     val parsed = usbManager.parseRawPayload(rawInputText, isHexMode)
                                     parsed.onFailure { err ->
                                         val msg = err.message ?: "Invalid raw payload"
-                                        usbManager.appendLog("RAW PARSE ERROR: $msg")
+                                        usbManager.logError(LogCategory.USB, "Raw payload parse error: $msg")
                                         scope.launch { snackbarHostState.showSnackbar(msg) }
                                     }.onSuccess { bytes ->
                                         scope.launch {
@@ -1133,7 +1372,7 @@ fun MainScreen(
                 }
             }
 
-            // Diagnostics Log: collapsed by default to compact Logs (N) row with Copy / Clear
+            // Diagnostics Log: collapsed by default to compact Logs (N) row with Copy / Clear + severity filter when open
             OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
@@ -1159,7 +1398,7 @@ fun MainScreen(
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                             Text(
-                                text = strings.logsRowTitle(logs.size),
+                                text = strings.logsRowTitle(logEntries.size),
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -1206,31 +1445,105 @@ fun MainScreen(
                     }
 
                     AnimatedVisibility(visible = showLogs) {
-                        Surface(
-                            color = Color(0xFF101418),
-                            shape = RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            SelectionContainer {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 120.dp, max = 260.dp)
-                                        .verticalScroll(rememberScrollState())
-                                        .horizontalScroll(rememberScrollState())
-                                        .padding(10.dp)
-                                ) {
-                                    Text(
-                                        text = if (logs.isEmpty()) {
-                                            strings.emptyLogPlaceholder
+                        val warnCount = logEntries.count { it.severity == LogSeverity.WARN }
+                        val errCount = logEntries.count { it.severity == LogSeverity.ERR }
+                        val filteredLogs = when (selectedLogFilter) {
+                            LogFilter.ALL -> logEntries
+                            LogFilter.INFO -> logEntries.filter { it.severity == LogSeverity.INFO }
+                            LogFilter.WARN -> logEntries.filter { it.severity == LogSeverity.WARN }
+                            LogFilter.ERR -> logEntries.filter { it.severity == LogSeverity.ERR }
+                        }
+
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            FlowRow(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                FilterChip(
+                                    selected = selectedLogFilter == LogFilter.ALL,
+                                    onClick = { selectedLogFilter = LogFilter.ALL },
+                                    label = { Text("ALL", style = MaterialTheme.typography.labelSmall) }
+                                )
+                                FilterChip(
+                                    selected = selectedLogFilter == LogFilter.INFO,
+                                    onClick = { selectedLogFilter = LogFilter.INFO },
+                                    label = { Text("INFO", style = MaterialTheme.typography.labelSmall) }
+                                )
+                                FilterChip(
+                                    selected = selectedLogFilter == LogFilter.WARN,
+                                    onClick = { selectedLogFilter = LogFilter.WARN },
+                                    label = {
+                                        Text(
+                                            text = if (warnCount > 0) "WARN ($warnCount)" else "WARN",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                )
+                                FilterChip(
+                                    selected = selectedLogFilter == LogFilter.ERR,
+                                    onClick = { selectedLogFilter = LogFilter.ERR },
+                                    label = {
+                                        Text(
+                                            text = if (errCount > 0) "ERR ($errCount)" else "ERR",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                )
+                            }
+
+                            Surface(
+                                color = Color(0xFF101418),
+                                shape = RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                SelectionContainer {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 120.dp, max = 260.dp)
+                                            .verticalScroll(rememberScrollState())
+                                            .horizontalScroll(rememberScrollState())
+                                            .padding(10.dp)
+                                    ) {
+                                        if (filteredLogs.isEmpty()) {
+                                            Text(
+                                                text = if (logEntries.isEmpty()) {
+                                                    strings.emptyLogPlaceholder
+                                                } else {
+                                                    strings.noMatchingLogs
+                                                },
+                                                color = Color(0xFF9FB4A8),
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                lineHeight = 16.sp
+                                            )
                                         } else {
-                                            logs.joinToString("\n")
-                                        },
-                                        color = Color(0xFFD7F2E3),
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.sp,
-                                        lineHeight = 16.sp
-                                    )
+                                            val styledLogs = buildAnnotatedString {
+                                                filteredLogs.forEachIndexed { idx, entry ->
+                                                    val lineColor = when (entry.severity) {
+                                                        LogSeverity.INFO -> Color(0xFFD7F2E3)
+                                                        LogSeverity.WARN -> Color(0xFFFFE082)
+                                                        LogSeverity.ERR -> Color(0xFFFF8A80)
+                                                    }
+                                                    withStyle(SpanStyle(color = lineColor)) {
+                                                        append(entry.formatted)
+                                                    }
+                                                    if (idx < filteredLogs.lastIndex) {
+                                                        append("\n")
+                                                    }
+                                                }
+                                            }
+                                            Text(
+                                                text = styledLogs,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                lineHeight = 16.sp
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1379,14 +1692,49 @@ private fun StatusPill(
     }
 }
 
+private fun classifyDocumentKind(mimeType: String, displayName: String): DocumentKind {
+    val mime = mimeType.lowercase(Locale.US)
+    val name = displayName.lowercase(Locale.US)
+    return when {
+        mime == MIME_DOC || mime == MIME_DOCX || name.endsWith(".doc") || name.endsWith(".docx") ->
+            DocumentKind.WORD
+        mime == MIME_XLS || mime == MIME_XLSX || name.endsWith(".xls") || name.endsWith(".xlsx") ->
+            DocumentKind.EXCEL
+        mime == MIME_PDF ->
+            DocumentKind.PDF
+        mime.startsWith("image/") ->
+            DocumentKind.IMAGE
+        mime.startsWith("text/") ->
+            DocumentKind.TEXT
+        // Only fall back to filename extension when MIME is generic/unknown
+        (mime.isBlank() || mime == "application/octet-stream" || mime == "*/*") && name.endsWith(".pdf") ->
+            DocumentKind.PDF
+        (mime.isBlank() || mime == "application/octet-stream" || mime == "*/*") &&
+            (name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".png") || name.endsWith(".webp")) ->
+            DocumentKind.IMAGE
+        (mime.isBlank() || mime == "application/octet-stream" || mime == "*/*") && name.endsWith(".txt") ->
+            DocumentKind.TEXT
+        else -> DocumentKind.OTHER
+    }
+}
+
+private fun isStrictPdfDocument(doc: PickedDocument): Boolean {
+    if (doc.kind != DocumentKind.PDF) return false
+    val mime = doc.mimeType.lowercase(Locale.US)
+    return mime == MIME_PDF ||
+        ((mime == "application/octet-stream" || mime.isBlank()) && doc.displayName.endsWith(".pdf", ignoreCase = true))
+}
+
 private fun readPickedDocumentMetadata(
     context: Context,
     uri: Uri,
-    fallbackMime: String?
+    fallbackMime: String?,
+    onLogWarn: (String) -> Unit,
+    onLogError: (String) -> Unit
 ): PickedDocument {
     var name = uri.lastPathSegment ?: "document"
     var size = -1L
-    runCatching {
+    try {
         context.contentResolver.query(
             uri,
             arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
@@ -1405,21 +1753,66 @@ private fun readPickedDocumentMetadata(
                 }
             }
         }
+    } catch (e: SecurityException) {
+        onLogError("URI metadata permission denied ($uri): ${e.message}")
+    } catch (e: Exception) {
+        onLogWarn("Could not query document metadata ($uri): ${e.javaClass.simpleName}: ${e.message}")
     }
-    val resolvedMime = context.contentResolver.getType(uri)
+
+    val providerMime = try {
+        context.contentResolver.getType(uri)
+    } catch (e: SecurityException) {
+        onLogError("URI getType permission denied ($uri): ${e.message}")
+        null
+    } catch (_: Exception) {
+        null
+    }
+
+    val resolvedMime = providerMime
         ?: fallbackMime?.takeIf { !it.endsWith("/*") }
         ?: when {
-            name.endsWith(".pdf", ignoreCase = true) -> "application/pdf"
+            name.endsWith(".pdf", ignoreCase = true) -> MIME_PDF
+            name.endsWith(".doc", ignoreCase = true) -> MIME_DOC
+            name.endsWith(".docx", ignoreCase = true) -> MIME_DOCX
+            name.endsWith(".xls", ignoreCase = true) -> MIME_XLS
+            name.endsWith(".xlsx", ignoreCase = true) -> MIME_XLSX
             name.endsWith(".png", ignoreCase = true) -> "image/png"
-            name.endsWith(".txt", ignoreCase = true) -> "text/plain"
-            else -> fallbackMime ?: "image/jpeg"
+            name.endsWith(".jpg", ignoreCase = true) || name.endsWith(".jpeg", ignoreCase = true) -> "image/jpeg"
+            name.endsWith(".txt", ignoreCase = true) -> MIME_TEXT
+            else -> fallbackMime ?: "application/octet-stream"
         }
+
+    val kind = classifyDocumentKind(resolvedMime, name)
     return PickedDocument(
         uri = uri,
         displayName = name,
         mimeType = resolvedMime,
-        sizeBytes = size
+        sizeBytes = size,
+        kind = kind
     )
+}
+
+private fun readDocumentBytesSafely(context: Context, doc: PickedDocument): Result<ByteArray> {
+    return try {
+        when {
+            doc.inlineText != null -> Result.success((doc.inlineText + "\n\n\n").toByteArray(Charsets.UTF_8))
+            doc.uri != null -> {
+                val bytes = context.contentResolver.openInputStream(doc.uri)?.use { it.readBytes() }
+                if (bytes == null || bytes.isEmpty()) {
+                    Result.failure(IllegalStateException("Selected file is empty or unreadable."))
+                } else {
+                    Result.success(bytes)
+                }
+            }
+            else -> Result.failure(IllegalStateException("No readable URI for document."))
+        }
+    } catch (e: SecurityException) {
+        Result.failure(SecurityException("URI read permission expired or denied. Re-pick or re-share the file.", e))
+    } catch (e: FileNotFoundException) {
+        Result.failure(FileNotFoundException("File not found or inaccessible: ${e.message}"))
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
 }
 
 private fun renderTextPreview(context: Context, doc: PickedDocument): PreviewRenderResult {
@@ -1437,6 +1830,8 @@ private fun renderTextPreview(context: Context, doc: PickedDocument): PreviewRen
             val preview = if (text.length > 4000) text.take(4000) + "\n..." else text
             PreviewRenderResult(bitmap = null, textPreview = preview, pageCount = 1, error = null)
         }
+    } catch (e: SecurityException) {
+        PreviewRenderResult(null, null, 0, "URI permission denied reading text: ${e.message}", isPermissionError = true)
     } catch (e: Exception) {
         PreviewRenderResult(null, null, 0, "Text read error: ${e.javaClass.simpleName}: ${e.message}")
     }
@@ -1481,6 +1876,14 @@ private fun renderPdfPage(context: Context, uri: Uri, pageIndex: Int): PreviewRe
                 }
             }
         }
+    } catch (e: SecurityException) {
+        PreviewRenderResult(
+            bitmap = null,
+            textPreview = null,
+            pageCount = 0,
+            error = "PDF URI permission denied: ${e.message}",
+            isPermissionError = true
+        )
     } catch (e: Exception) {
         PreviewRenderResult(
             bitmap = null,
@@ -1514,6 +1917,14 @@ private fun renderImagePreview(context: Context, uri: Uri): PreviewRenderResult 
         } else {
             PreviewRenderResult(bitmap, null, 1, null)
         }
+    } catch (e: SecurityException) {
+        PreviewRenderResult(
+            bitmap = null,
+            textPreview = null,
+            pageCount = 0,
+            error = "Image URI permission denied: ${e.message}",
+            isPermissionError = true
+        )
     } catch (e: Exception) {
         PreviewRenderResult(
             bitmap = null,

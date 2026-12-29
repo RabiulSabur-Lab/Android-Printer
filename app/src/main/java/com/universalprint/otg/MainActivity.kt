@@ -24,6 +24,7 @@ import androidx.core.content.IntentCompat
 import com.universalprint.otg.ui.AppLanguage
 import com.universalprint.otg.ui.IncomingSharePayload
 import com.universalprint.otg.ui.MainScreen
+import com.universalprint.otg.usb.LogCategory
 import com.universalprint.otg.usb.UsbOtgPrinterManager
 
 class MainActivity : ComponentActivity() {
@@ -73,41 +74,77 @@ class MainActivity : ComponentActivity() {
 
         when (intent.action) {
             Intent.ACTION_SEND -> {
-                val streamUri = IntentCompat.getParcelableExtra(
-                    intent,
-                    Intent.EXTRA_STREAM,
-                    Uri::class.java
-                ) ?: extractFirstClipUri(intent)
-                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-                val sharedSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
-                if (streamUri != null || !sharedText.isNullOrBlank()) {
-                    incomingShare = IncomingSharePayload(
-                        uri = streamUri,
-                        mimeType = intent.type,
-                        sharedText = sharedText,
-                        sharedSubject = sharedSubject,
-                        sourceAction = Intent.ACTION_SEND,
-                        receivedAtMs = System.currentTimeMillis()
+                try {
+                    val streamUri = IntentCompat.getParcelableExtra(
+                        intent,
+                        Intent.EXTRA_STREAM,
+                        Uri::class.java
+                    ) ?: extractFirstClipUri(intent)
+                    val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    val sharedSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+                    if (streamUri != null || !sharedText.isNullOrBlank()) {
+                        incomingShare = IncomingSharePayload(
+                            uri = streamUri,
+                            mimeType = intent.type,
+                            sharedText = sharedText,
+                            sharedSubject = sharedSubject,
+                            sourceAction = Intent.ACTION_SEND,
+                            receivedAtMs = System.currentTimeMillis()
+                        )
+                        usbPrinterManager.logInfo(
+                            LogCategory.FILE,
+                            "Incoming ACTION_SEND: mime=${intent.type ?: "unknown"}, uri=${streamUri ?: "inline-text"}"
+                        )
+                    } else {
+                        usbPrinterManager.logWarn(
+                            LogCategory.FILE,
+                            "ACTION_SEND received without EXTRA_STREAM, ClipData URI, or EXTRA_TEXT (mime=${intent.type ?: "null"})."
+                        )
+                    }
+                } catch (e: SecurityException) {
+                    usbPrinterManager.logError(
+                        LogCategory.FILE,
+                        "ACTION_SEND URI permission denied: ${e.message}"
                     )
-                    usbPrinterManager.appendLog(
-                        "Incoming ACTION_SEND: mime=${intent.type ?: "unknown"}, uri=${streamUri ?: "inline-text"}"
+                } catch (e: Exception) {
+                    usbPrinterManager.logError(
+                        LogCategory.FILE,
+                        "ACTION_SEND handling error: ${e.javaClass.simpleName}: ${e.message}"
                     )
                 }
             }
 
             Intent.ACTION_VIEW -> {
-                val viewUri = intent.data ?: extractFirstClipUri(intent)
-                if (viewUri != null) {
-                    incomingShare = IncomingSharePayload(
-                        uri = viewUri,
-                        mimeType = intent.type,
-                        sharedText = null,
-                        sharedSubject = null,
-                        sourceAction = Intent.ACTION_VIEW,
-                        receivedAtMs = System.currentTimeMillis()
+                try {
+                    val viewUri = intent.data ?: extractFirstClipUri(intent)
+                    if (viewUri != null) {
+                        incomingShare = IncomingSharePayload(
+                            uri = viewUri,
+                            mimeType = intent.type,
+                            sharedText = null,
+                            sharedSubject = null,
+                            sourceAction = Intent.ACTION_VIEW,
+                            receivedAtMs = System.currentTimeMillis()
+                        )
+                        usbPrinterManager.logInfo(
+                            LogCategory.FILE,
+                            "Incoming ACTION_VIEW: mime=${intent.type ?: "unknown"}, uri=$viewUri"
+                        )
+                    } else {
+                        usbPrinterManager.logWarn(
+                            LogCategory.FILE,
+                            "ACTION_VIEW received without data URI (mime=${intent.type ?: "null"})."
+                        )
+                    }
+                } catch (e: SecurityException) {
+                    usbPrinterManager.logError(
+                        LogCategory.FILE,
+                        "ACTION_VIEW URI permission denied: ${e.message}"
                     )
-                    usbPrinterManager.appendLog(
-                        "Incoming ACTION_VIEW: mime=${intent.type ?: "unknown"}, uri=$viewUri"
+                } catch (e: Exception) {
+                    usbPrinterManager.logError(
+                        LogCategory.FILE,
+                        "ACTION_VIEW handling error: ${e.javaClass.simpleName}: ${e.message}"
                     )
                 }
             }
@@ -134,7 +171,7 @@ class MainActivity : ComponentActivity() {
             .edit()
             .putString(KEY_LANGUAGE, next.name)
             .apply()
-        usbPrinterManager.appendLog("UI language switched to ${next.name}")
+        usbPrinterManager.logInfo(LogCategory.APP, "UI language switched to ${next.name}")
     }
 
     companion object {

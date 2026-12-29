@@ -25,6 +25,8 @@ import android.printservice.PrinterDiscoverySession
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.universalprint.otg.R
+import com.universalprint.otg.usb.DiagnosticsLogStore
+import com.universalprint.otg.usb.LogCategory
 import com.universalprint.otg.usb.UsbOtgPrinterManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -75,54 +77,72 @@ class OtgPrintService : PrintService() {
         if (jobKey != null) {
             cancelledJobs[jobKey]?.set(true)
         }
+        DiagnosticsLogStore.warn(LogCategory.PRINT, "PrintService cancel requested for job=${jobKey ?: "unknown"}")
         if (printJob.isQueued || printJob.isStarted || printJob.isBlocked) {
             printJob.cancel()
         }
     }
 
     override fun onPrintJobQueued(printJob: PrintJob) {
+        val jobLabel = printJob.info.label ?: "unnamed-job"
         val printerLocalId = printJob.info.printerId?.localId
+        DiagnosticsLogStore.info(
+            LogCategory.PRINT,
+            "PrintService job queued: '$jobLabel' -> printer=${printerLocalId ?: "null"}"
+        )
+
         if (printerLocalId == null || printerLocalId == PLACEHOLDER_NO_PRINTER_ID) {
-            printJob.fail("No supported USB OTG printer connected. Connect a printer and open OTG-Print.")
+            val msg = "No supported USB OTG printer connected. Connect a printer and open OTG-Print."
+            DiagnosticsLogStore.warn(LogCategory.PRINT, "Job '$jobLabel' failed: $msg")
+            printJob.fail(msg)
             return
         }
 
         val device = findUsbDeviceByLocalId(printerLocalId)
         if (device == null) {
-            printJob.fail("USB OTG printer disconnected. Reconnect OTG cable and retry.")
+            val msg = "USB OTG printer disconnected. Reconnect OTG cable and retry."
+            DiagnosticsLogStore.error(LogCategory.PRINT, "Job '$jobLabel' failed: $msg")
+            printJob.fail(msg)
             return
         }
 
         val knownProfile = UsbOtgPrinterManager.lookupKnownPrinter(device.vendorId, device.productId)
         if (knownProfile?.requiresHostDriver == true) {
-            // Never fake success on host-based Canon CAPT / UFR II LT laser printers.
-            printJob.fail(
-                "${knownProfile.modelName} (CAPT/UFR-II-LT) cannot print directly over Android USB OTG without a host driver."
-            )
+            val msg = "${knownProfile.modelName} (CAPT/UFR-II-LT) cannot print directly over Android USB OTG without a host driver."
+            DiagnosticsLogStore.warn(LogCategory.PRINT, "Job '$jobLabel' rejected [Host-Based]: $msg")
+            printJob.fail(msg)
             return
         }
 
         if (!usbManager.hasPermission(device)) {
-            printJob.fail("USB OTG permission not granted. Open OTG-Print, tap Grant USB Permission, and retry.")
+            val msg = "USB OTG permission not granted. Open OTG-Print, tap Grant USB Permission, and retry."
+            DiagnosticsLogStore.warn(LogCategory.PRINT, "Job '$jobLabel' blocked [Permission]: $msg")
+            printJob.fail(msg)
             return
         }
 
         val bulkTarget = findPreferredBulkOut(device)
         if (bulkTarget == null) {
-            printJob.fail("Selected USB device has no Bulk-Out endpoint.")
+            val msg = "Selected USB device has no Bulk-Out endpoint."
+            DiagnosticsLogStore.error(LogCategory.PRINT, "Job '$jobLabel' failed: $msg")
+            printJob.fail(msg)
             return
         }
 
         val rawPfd = printJob.document.data
         if (rawPfd == null) {
-            printJob.fail("Print document stream is empty.")
+            val msg = "Print document stream is empty."
+            DiagnosticsLogStore.error(LogCategory.PRINT, "Job '$jobLabel' failed: $msg")
+            printJob.fail(msg)
             return
         }
 
         val dupPfd = try {
             rawPfd.dup()
         } catch (e: Exception) {
-            printJob.fail("Failed to read print document: ${e.message}")
+            val msg = "Failed to read print document PFD: ${e.javaClass.simpleName}: ${e.message}"
+            DiagnosticsLogStore.error(LogCategory.PRINT, "Job '$jobLabel' failed: $msg")
+            printJob.fail(msg)
             return
         }
 
@@ -135,6 +155,7 @@ class OtgPrintService : PrintService() {
         if (!printJob.start()) {
             runCatching { dupPfd.close() }
             if (jobKey != null) cancelledJobs.remove(jobKey)
+            DiagnosticsLogStore.warn(LogCategory.PRINT, "Job '$jobLabel' could not enter started state.")
             return
         }
 
@@ -160,13 +181,21 @@ class OtgPrintService : PrintService() {
             if (jobKey != null) cancelledJobs.remove(jobKey)
             when {
                 cancelFlag.get() || printJob.isCancelled -> {
+                    DiagnosticsLogStore.warn(LogCategory.PRINT, "Job '$jobLabel' cancelled.")
                     if (!printJob.isCancelled) printJob.cancel()
                 }
                 outcome.isSuccess -> {
+                    val sent = outcome.getOrDefault(0)
+                    DiagnosticsLogStore.info(
+                        LogCategory.PRINT,
+                        "Job '$jobLabel' delivered $sent B over USB Bulk-Out (escPosRaster=$useEscPosRaster)."
+                    )
                     printJob.complete()
                 }
                 else -> {
-                    printJob.fail(outcome.exceptionOrNull()?.message ?: "USB OTG print transfer failed.")
+                    val errMsg = outcome.exceptionOrNull()?.message ?: "USB OTG print transfer failed."
+                    DiagnosticsLogStore.error(LogCategory.PRINT, "Job '$jobLabel' failed: $errMsg")
+                    printJob.fail(errMsg)
                 }
             }
         }
