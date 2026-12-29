@@ -46,9 +46,7 @@ data class KnownPrinterProfile(
 enum class TransferOutcome {
     USB_BYTES_DELIVERED_ONLY,
     USB_TRANSFER_BLOCKED_HOST_BASED,
-    USB_TRANSFER_FAILED,
-    BRIDGE_JOB_ACCEPTED,
-    BRIDGE_FAILED
+    USB_TRANSFER_FAILED
 }
 
 data class UsbEndpointInfo(
@@ -311,7 +309,7 @@ class UsbOtgPrinterManager(private val context: Context) {
 
     init {
         val abis = Build.SUPPORTED_ABIS.joinToString(", ")
-        appendLog("OTG-Print started (100% free, zero ads/telemetry)")
+        appendLog("OTG-Print started (100% free, 100% offline USB OTG, zero telemetry)")
         appendLog("Device: ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT}) | ABIs: $abis")
         appendLog("USB Host feature (FEATURE_USB_HOST): $hasUsbHostFeature")
         if (!hasUsbHostFeature) {
@@ -446,9 +444,10 @@ class UsbOtgPrinterManager(private val context: Context) {
                     }
                     if (info.isCanonHostBased) {
                         appendLog(
-                            "    NOTICE [Host-Based Printer]: ${info.displayTitle} uses Canon UFR II LT / CAPT host-based rendering. " +
-                                "Raw PDF/ESC-POS bytes sent to Bulk-Out ${info.preferredBulkOut?.endpoint?.addressHex ?: "EP"} will NOT print pages on their own. " +
-                                "Use LAN Bridge (CUPS/IPP with Canon driver) to print, or run USB Diagnostic Probe."
+                            "    NOTICE [Host-Based Printer]: ${info.displayTitle} uses Canon CAPT / UFR II LT host-based rendering " +
+                                "and cannot print directly over Android USB OTG without a host driver. " +
+                                "Raw PDF/ESC-POS bytes sent to Bulk-Out ${info.preferredBulkOut?.endpoint?.addressHex ?: "EP"} will not render pages. " +
+                                "IEEE 1284 / Bulk-IN diagnostics remain available under Advanced."
                         )
                     }
                 }
@@ -714,9 +713,8 @@ class UsbOtgPrinterManager(private val context: Context) {
         }
 
         if (deviceInfo.isCanonHostBased && !allowHostBasedRawProbe) {
-            val msg = "${deviceInfo.displayTitle} is a Canon UFR II LT / CAPT host-based printer. " +
-                "Raw PDF/ESC-POS bytes over USB cannot render pages. Use LAN Bridge (CUPS/IPP), " +
-                "or enable 'Allow raw USB diagnostic probe' under Advanced."
+            val msg = "${deviceInfo.displayTitle} (CAPT/UFR-II-LT) cannot print directly over Android USB OTG without a host driver. " +
+                "Run Probe USB (1284 + Bulk-IN) or enable 'Allow raw USB diagnostic probe' under Advanced for diagnostics."
             appendLog("BLOCKED [Host-Based Guard]: $msg")
             return@withContext TransferResult(
                 success = false,

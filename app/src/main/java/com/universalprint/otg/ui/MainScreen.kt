@@ -41,7 +41,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Info
@@ -95,9 +94,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.universalprint.otg.R
-import com.universalprint.otg.bridge.BridgeProbeResult
-import com.universalprint.otg.bridge.BridgeProtocol
-import com.universalprint.otg.bridge.NetworkPrintBridgeClient
 import com.universalprint.otg.usb.TransferOutcome
 import com.universalprint.otg.usb.TransferResult
 import com.universalprint.otg.usb.UsbOtgPrinterManager
@@ -113,16 +109,9 @@ enum class AppLanguage {
     BN
 }
 
-private enum class ConnectionMode {
-    USB_OTG,
-    LAN_BRIDGE
-}
-
 private data class UiStrings(
     val appTitle: String,
     val printerCardTitle: String,
-    val usbModeLabel: String,
-    val bridgeModeLabel: String,
     val scanUsb: String,
     val otgReady: String,
     val otgUnavailable: String,
@@ -136,15 +125,6 @@ private data class UiStrings(
     val noBulkOut: String,
     val canonNoticeTitle: String,
     val canonNoticeBody: String,
-    val switchToBridgeButton: String,
-    val bridgeIppLabel: String,
-    val bridgeHttpLabel: String,
-    val bridgeUrlLabel: String,
-    val bridgeUrlHintIpp: String,
-    val bridgeUrlHintHttp: String,
-    val bridgeHelperText: String,
-    val testBridgeButton: String,
-    val testingBridge: String,
     val documentCardTitle: String,
     val pickFileButton: String,
     val noFileSelected: String,
@@ -153,13 +133,10 @@ private data class UiStrings(
     val pageCounter: (Int, Int) -> String,
     val printCardTitle: String,
     val printButton: String,
-    val printViaBridgeButton: String,
     val printingProgress: String,
     val printDocHint: (String) -> String,
     val printTestFallbackHint: String,
-    val printBridgeTestFallbackHint: String,
     val connectPrinterFirst: String,
-    val enterBridgeUrlFirst: String,
     val canonPrintBlockedHint: String,
     val advancedToggle: String,
     val probeUsbButton: String,
@@ -183,30 +160,19 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
     AppLanguage.EN -> UiStrings(
         appTitle = "OTG-Print",
         printerCardTitle = "Printer",
-        usbModeLabel = "USB OTG",
-        bridgeModeLabel = "LAN Bridge",
         scanUsb = "Scan USB",
         otgReady = "OTG Ready",
         otgUnavailable = "Check OTG",
         noPrinterConnected = "No USB printer detected",
         noPrinterHint = "Connect an OTG cable + powered printer, then tap Scan USB.",
         printerClassBadge = "Class 7",
-        hostBasedBadge = "CAPT / UFR-II",
+        hostBasedBadge = "CAPT / UFR-II-LT",
         permissionOk = "Ready",
         permissionNeeded = "Permission Needed",
         grantPermission = "Grant USB Permission",
         noBulkOut = "No Bulk-Out EP",
-        canonNoticeTitle = "Host-based Canon CAPT / UFR II LT printer detected",
-        canonNoticeBody = "Raw PDF or ESC/POS bytes sent over USB EP 0x01 will not render pages on Canon LBP6030/6030B/6018L without a host CAPT/UFR-II driver. Use LAN Bridge (PC or Raspberry Pi running CUPS + Canon driver) to print.",
-        switchToBridgeButton = "Use LAN Bridge",
-        bridgeIppLabel = "IPP / CUPS",
-        bridgeHttpLabel = "HTTP Bridge",
-        bridgeUrlLabel = "Bridge / CUPS URL",
-        bridgeUrlHintIpp = "http://192.168.1.10:631/printers/Canon_LBP6030",
-        bridgeUrlHintHttp = "http://192.168.1.10:8080/print",
-        bridgeHelperText = "Local LAN only (same Wi-Fi as your PC / Raspberry Pi CUPS bridge).",
-        testBridgeButton = "Test Bridge",
-        testingBridge = "Testing...",
+        canonNoticeTitle = "Direct Android USB OTG printing unsupported for this model",
+        canonNoticeBody = "Canon LBP6030/6030B/6018L (CAPT/UFR-II-LT) cannot print directly over Android USB OTG without a host driver. Raw PDF or ESC/POS bytes sent to Bulk-Out EP 0x01 will not render pages. IEEE 1284 & Bulk-IN diagnostics remain available under Advanced.",
         documentCardTitle = "Document",
         pickFileButton = "Pick PDF / JPG / PNG",
         noFileSelected = "No file selected (uses offline SAF, zero storage permissions).",
@@ -215,14 +181,11 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         pageCounter = { current, total -> "Page $current / $total" },
         printCardTitle = "Print",
         printButton = "Print",
-        printViaBridgeButton = "Print via LAN Bridge",
         printingProgress = "Sending...",
-        printDocHint = { name -> "Ready to print: $name" },
-        printTestFallbackHint = "No file selected — sends an ESC/POS test page over USB.",
-        printBridgeTestFallbackHint = "No file selected — sends a plain-text test job to the LAN Bridge.",
+        printDocHint = { name -> "Ready to print via USB OTG: $name" },
+        printTestFallbackHint = "No file selected — prints an ESC/POS test page over USB OTG.",
         connectPrinterFirst = "Connect and authorize a USB printer first.",
-        enterBridgeUrlFirst = "Enter a valid LAN CUPS/IPP or HTTP Bridge URL above.",
-        canonPrintBlockedHint = "Raw USB blocked for host-based Canon printer. Switch to LAN Bridge to print, or enable diagnostic probe under Advanced.",
+        canonPrintBlockedHint = "Canon LBP6030/6030B/6018L (CAPT/UFR-II-LT) cannot print directly over Android USB OTG without a host driver. Use Advanced for IEEE 1284 / Bulk-IN diagnostics.",
         advancedToggle = "Advanced / Raw ESC-POS",
         probeUsbButton = "Probe USB (1284 + Bulk-IN)",
         allowHostRawProbeLabel = "Allow raw USB diagnostic probe on host-based printer",
@@ -244,30 +207,19 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
     AppLanguage.BN -> UiStrings(
         appTitle = "OTG-Print",
         printerCardTitle = "প্রিন্টার",
-        usbModeLabel = "USB OTG",
-        bridgeModeLabel = "LAN ব্রিজ",
         scanUsb = "USB স্ক্যান",
         otgReady = "OTG প্রস্তুত",
         otgUnavailable = "OTG দেখুন",
         noPrinterConnected = "কোনো USB প্রিন্টার পাওয়া যায়নি",
         noPrinterHint = "OTG ক্যাবল ও চালু থাকা প্রিন্টার লাগিয়ে 'USB স্ক্যান' চাপুন।",
         printerClassBadge = "ক্লাস ৭",
-        hostBasedBadge = "CAPT / UFR-II",
+        hostBasedBadge = "CAPT / UFR-II-LT",
         permissionOk = "প্রস্তুত",
         permissionNeeded = "অনুমতি প্রয়োজন",
         grantPermission = "USB অনুমতি দিন",
         noBulkOut = "Bulk-Out EP নেই",
-        canonNoticeTitle = "হোস্ট-ভিত্তিক Canon CAPT / UFR II LT প্রিন্টার শনাক্ত হয়েছে",
-        canonNoticeBody = "Canon LBP6030/6030B/6018L প্রিন্টারে USB দিয়ে সরাসরি raw PDF বা ESC/POS পাঠালে পেজ প্রিন্ট হয় না (হোস্ট ড্রাইভার লাগে)। প্রিন্ট করতে একই Wi-Fi তে থাকা PC/Raspberry Pi এর CUPS LAN ব্রিজ ব্যবহার করুন।",
-        switchToBridgeButton = "LAN ব্রিজ ব্যবহার করুন",
-        bridgeIppLabel = "IPP / CUPS",
-        bridgeHttpLabel = "HTTP ব্রিজ",
-        bridgeUrlLabel = "ব্রিজ / CUPS URL",
-        bridgeUrlHintIpp = "http://192.168.1.10:631/printers/Canon_LBP6030",
-        bridgeUrlHintHttp = "http://192.168.1.10:8080/print",
-        bridgeHelperText = "শুধুমাত্র লোকাল LAN (PC বা Raspberry Pi CUPS ব্রিজের সাথে একই Wi-Fi)।",
-        testBridgeButton = "ব্রিজ টেস্ট",
-        testingBridge = "টেস্ট হচ্ছে...",
+        canonNoticeTitle = "এই মডেলে সরাসরি Android USB OTG প্রিন্ট সমর্থিত নয়",
+        canonNoticeBody = "Canon LBP6030/6030B/6018L (CAPT/UFR-II-LT) প্রিন্টারে হোস্ট ড্রাইভার ছাড়া Android USB OTG দিয়ে সরাসরি প্রিন্ট করা যায় না। Bulk-Out EP 0x01 এ raw PDF বা ESC/POS পাঠালে পেজ প্রিন্ট হবে না। Advanced সেকশন থেকে IEEE 1284 ও Bulk-IN ডায়াগনস্টিক চালানো যাবে।",
         documentCardTitle = "ডকুমেন্ট",
         pickFileButton = "PDF / JPG / PNG বাছুন",
         noFileSelected = "কোনো ফাইল বাছা হয়নি (অফলাইন SAF, স্টোরেজ পারমিশন লাগে না)।",
@@ -276,14 +228,11 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         pageCounter = { current, total -> "পৃষ্ঠা $current / $total" },
         printCardTitle = "প্রিন্ট",
         printButton = "প্রিন্ট করুন",
-        printViaBridgeButton = "LAN ব্রিজে প্রিন্ট করুন",
         printingProgress = "পাঠানো হচ্ছে...",
-        printDocHint = { name -> "প্রিন্টের জন্য প্রস্তুত: $name" },
-        printTestFallbackHint = "ফাইল বাছা নেই — USB দিয়ে ESC/POS টেস্ট পেজ পাঠাবে।",
-        printBridgeTestFallbackHint = "ফাইল বাছা নেই — LAN ব্রিজে টেক্সট টেস্ট পেজ পাঠাবে।",
+        printDocHint = { name -> "USB OTG দিয়ে প্রিন্টের জন্য প্রস্তুত: $name" },
+        printTestFallbackHint = "ফাইল বাছা নেই — USB OTG দিয়ে ESC/POS টেস্ট পেজ প্রিন্ট হবে।",
         connectPrinterFirst = "প্রথমে অনুমতিসহ একটি USB প্রিন্টার সংযুক্ত করুন।",
-        enterBridgeUrlFirst = "উপরে একটি সঠিক LAN CUPS/IPP বা HTTP ব্রিজ URL দিন।",
-        canonPrintBlockedHint = "হোস্ট-ভিত্তিক Canon প্রিন্টারে raw USB বন্ধ রাখা হয়েছে। প্রিন্ট করতে LAN ব্রিজ বেছে নিন, অথবা Advanced থেকে ডায়াগনস্টিক প্রোব চালু করুন।",
+        canonPrintBlockedHint = "Canon LBP6030/6030B/6018L (CAPT/UFR-II-LT) হোস্ট ড্রাইভার ছাড়া সরাসরি Android USB OTG তে প্রিন্ট করতে পারে না। IEEE 1284 / Bulk-IN ডায়াগনস্টিকের জন্য Advanced খুলুন।",
         advancedToggle = "অ্যাডভান্সড / Raw ESC-POS",
         probeUsbButton = "USB প্রোব (1284 + Bulk-IN)",
         allowHostRawProbeLabel = "হোস্ট-ভিত্তিক প্রিন্টারে raw USB ডায়াগনস্টিক প্রোব অনুমতি দিন",
@@ -320,10 +269,6 @@ private data class PreviewRenderResult(
     val error: String?
 )
 
-private const val BRIDGE_PREFS_NAME = "otg_print_bridge_prefs"
-private const val KEY_BRIDGE_URL = "bridge_url"
-private const val KEY_BRIDGE_PROTOCOL = "bridge_protocol"
-
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MainScreen(
@@ -336,38 +281,14 @@ fun MainScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val strings = remember(language) { stringsFor(language) }
 
-    val bridgeClient = remember(usbManager) {
-        NetworkPrintBridgeClient(onLog = { usbManager.appendLog(it) })
-    }
-    val bridgePrefs = remember(context) {
-        context.getSharedPreferences(BRIDGE_PREFS_NAME, Context.MODE_PRIVATE)
-    }
-
     val devices by usbManager.devices.collectAsState()
     val selectedDeviceName by usbManager.selectedDeviceName.collectAsState()
-    val isUsbBusy by usbManager.isTransferring.collectAsState()
+    val isTransferring by usbManager.isTransferring.collectAsState()
     val logs by usbManager.logs.collectAsState()
 
     val selectedDevice: UsbPrinterDeviceInfo? = remember(devices, selectedDeviceName) {
         devices.firstOrNull { it.deviceName == selectedDeviceName } ?: devices.firstOrNull()
     }
-
-    var connectionMode by remember { mutableStateOf(ConnectionMode.USB_OTG) }
-    var bridgeProtocol by remember {
-        val saved = bridgePrefs.getString(KEY_BRIDGE_PROTOCOL, BridgeProtocol.IPP_CUPS.name)
-        mutableStateOf(
-            if (saved == BridgeProtocol.HTTP_BRIDGE.name) {
-                BridgeProtocol.HTTP_BRIDGE
-            } else {
-                BridgeProtocol.IPP_CUPS
-            }
-        )
-    }
-    var bridgeUrl by remember {
-        mutableStateOf(bridgePrefs.getString(KEY_BRIDGE_URL, "") ?: "")
-    }
-    var isBridgeBusy by remember { mutableStateOf(false) }
-    var bridgeProbeResult by remember { mutableStateOf<BridgeProbeResult?>(null) }
 
     var pickedDoc by remember { mutableStateOf<PickedDocument?>(null) }
     var currentPageIndex by remember { mutableIntStateOf(0) }
@@ -382,8 +303,6 @@ fun MainScreen(
     var isHexMode by remember { mutableStateOf(true) }
     var rawInputText by remember { mutableStateOf("1B 40 48 65 6C 6C 6F 20 4F 54 47 0A 1B 64 03") }
     var lastTransferResult by remember { mutableStateOf<TransferResult?>(null) }
-
-    val isBusy = isUsbBusy || isBridgeBusy
 
     val safLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -485,7 +404,7 @@ fun MainScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Card 1: Printer (USB OTG or LAN Bridge)
+            // Card 1: Printer (100% Offline USB OTG)
             ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(14.dp),
@@ -496,35 +415,15 @@ fun MainScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = strings.printerCardTitle,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            FilterChip(
-                                selected = connectionMode == ConnectionMode.USB_OTG,
-                                onClick = { connectionMode = ConnectionMode.USB_OTG },
-                                label = {
-                                    Text(strings.usbModeLabel, style = MaterialTheme.typography.labelMedium)
-                                }
-                            )
-                            FilterChip(
-                                selected = connectionMode == ConnectionMode.LAN_BRIDGE,
-                                onClick = { connectionMode = ConnectionMode.LAN_BRIDGE },
-                                label = {
-                                    Text(strings.bridgeModeLabel, style = MaterialTheme.typography.labelMedium)
-                                }
-                            )
-                        }
-                    }
-
-                    if (connectionMode == ConnectionMode.USB_OTG) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            Text(
+                                text = strings.printerCardTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
                             StatusPill(
                                 text = if (usbManager.hasUsbHostFeature) {
                                     strings.otgReady
@@ -542,200 +441,90 @@ fun MainScreen(
                                     MaterialTheme.colorScheme.onErrorContainer
                                 }
                             )
-
-                            FilledTonalButton(
-                                onClick = { usbManager.scanDevices(logDetails = true) },
-                                enabled = !isBusy,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(strings.scanUsb, style = MaterialTheme.typography.labelLarge)
-                            }
                         }
 
-                        if (devices.isEmpty()) {
+                        FilledTonalButton(
+                            onClick = { usbManager.scanDevices(logDetails = true) },
+                            enabled = !isTransferring,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(strings.scanUsb, style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+
+                    if (devices.isEmpty()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = strings.noPrinterConnected,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = strings.noPrinterHint,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    } else {
+                        devices.forEach { deviceInfo ->
+                            val isSelected = selectedDevice?.deviceName == deviceInfo.deviceName
+                            CompactUsbDeviceCard(
+                                deviceInfo = deviceInfo,
+                                isSelected = isSelected,
+                                strings = strings,
+                                onSelect = { usbManager.selectDevice(deviceInfo.deviceName) },
+                                onRequestPermission = { usbManager.requestPermission(deviceInfo.device) }
+                            )
+                        }
+
+                        if (selectedDevice?.isCanonHostBased == true) {
                             Surface(
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Column(
                                     modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    Text(
-                                        text = strings.noPrinterConnected,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    Text(
-                                        text = strings.noPrinterHint,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        } else {
-                            devices.forEach { deviceInfo ->
-                                val isSelected = selectedDevice?.deviceName == deviceInfo.deviceName
-                                CompactUsbDeviceCard(
-                                    deviceInfo = deviceInfo,
-                                    isSelected = isSelected,
-                                    strings = strings,
-                                    onSelect = { usbManager.selectDevice(deviceInfo.deviceName) },
-                                    onRequestPermission = { usbManager.requestPermission(deviceInfo.device) }
-                                )
-                            }
-
-                            if (selectedDevice?.isCanonHostBased == true) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.75f),
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Column(
-                                        modifier = Modifier.padding(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Default.Info,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(18.dp),
-                                                tint = MaterialTheme.colorScheme.onTertiaryContainer
-                                            )
-                                            Text(
-                                                text = strings.canonNoticeTitle,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = FontWeight.Bold,
-                                                color = MaterialTheme.colorScheme.onTertiaryContainer
-                                            )
-                                        }
-                                        Text(
-                                            text = strings.canonNoticeBody,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                                        Icon(
+                                            imageVector = Icons.Default.Warning,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                            tint = MaterialTheme.colorScheme.onErrorContainer
                                         )
-                                        FilledTonalButton(
-                                            onClick = { connectionMode = ConnectionMode.LAN_BRIDGE },
-                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                                        ) {
-                                            Text(strings.switchToBridgeButton)
-                                        }
+                                        Text(
+                                            text = strings.canonNoticeTitle,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
                                     }
+                                    Text(
+                                        text = strings.canonNoticeBody,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
                                 }
-                            }
-                        }
-                    } else {
-                        // LAN / IPP / CUPS / HTTP Print-Bridge mode
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = bridgeProtocol == BridgeProtocol.IPP_CUPS,
-                                onClick = {
-                                    bridgeProtocol = BridgeProtocol.IPP_CUPS
-                                    bridgePrefs.edit()
-                                        .putString(KEY_BRIDGE_PROTOCOL, BridgeProtocol.IPP_CUPS.name)
-                                        .apply()
-                                },
-                                label = { Text(strings.bridgeIppLabel) }
-                            )
-                            FilterChip(
-                                selected = bridgeProtocol == BridgeProtocol.HTTP_BRIDGE,
-                                onClick = {
-                                    bridgeProtocol = BridgeProtocol.HTTP_BRIDGE
-                                    bridgePrefs.edit()
-                                        .putString(KEY_BRIDGE_PROTOCOL, BridgeProtocol.HTTP_BRIDGE.name)
-                                        .apply()
-                                },
-                                label = { Text(strings.bridgeHttpLabel) }
-                            )
-                        }
-
-                        OutlinedTextField(
-                            value = bridgeUrl,
-                            onValueChange = { updated ->
-                                bridgeUrl = updated
-                                bridgePrefs.edit().putString(KEY_BRIDGE_URL, updated.trim()).apply()
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            label = { Text(strings.bridgeUrlLabel) },
-                            placeholder = {
-                                Text(
-                                    text = if (bridgeProtocol == BridgeProtocol.IPP_CUPS) {
-                                        strings.bridgeUrlHintIpp
-                                    } else {
-                                        strings.bridgeUrlHintHttp
-                                    },
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp
-                                )
-                            },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodySmall.copy(
-                                fontFamily = FontFamily.Monospace
-                            )
-                        )
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = strings.bridgeHelperText,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            FilledTonalButton(
-                                onClick = {
-                                    scope.launch {
-                                        isBridgeBusy = true
-                                        val res = bridgeClient.testConnection(bridgeUrl, bridgeProtocol)
-                                        bridgeProbeResult = res
-                                        isBridgeBusy = false
-                                        snackbarHostState.showSnackbar(res.message)
-                                    }
-                                },
-                                enabled = !isBusy && bridgeUrl.isNotBlank(),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = if (isBridgeBusy) strings.testingBridge else strings.testBridgeButton,
-                                    style = MaterialTheme.typography.labelMedium
-                                )
-                            }
-                        }
-
-                        bridgeProbeResult?.let { probe ->
-                            Surface(
-                                color = if (probe.reachable) {
-                                    MaterialTheme.colorScheme.secondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.errorContainer
-                                },
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = probe.message,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (probe.reachable) {
-                                        MaterialTheme.colorScheme.onSecondaryContainer
-                                    } else {
-                                        MaterialTheme.colorScheme.onErrorContainer
-                                    },
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                )
                             }
                         }
                     }
@@ -913,7 +702,7 @@ fun MainScreen(
                 }
             }
 
-            // Card 3: Print (Primary button + collapsible Advanced / Raw ESC-POS)
+            // Card 3: Print (Direct USB OTG + collapsible Advanced / Raw ESC-POS & Diagnostics)
             ElevatedCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(14.dp),
@@ -926,100 +715,53 @@ fun MainScreen(
                     )
 
                     val usbReady = selectedDevice?.hasPermission == true
-                    val isHostBasedBlocked = connectionMode == ConnectionMode.USB_OTG &&
-                        selectedDevice?.isCanonHostBased == true &&
-                        !allowHostRawProbe
-                    val canPrimaryPrint = when (connectionMode) {
-                        ConnectionMode.USB_OTG -> !isBusy && usbReady && !isHostBasedBlocked
-                        ConnectionMode.LAN_BRIDGE -> !isBusy && bridgeUrl.isNotBlank()
-                    }
+                    val isHostBasedBlocked = selectedDevice?.isCanonHostBased == true && !allowHostRawProbe
+                    val canPrimaryPrint = !isTransferring && usbReady && !isHostBasedBlocked
                     val activeDoc = pickedDoc
 
                     Button(
                         onClick = {
-                            if (connectionMode == ConnectionMode.LAN_BRIDGE) {
+                            val target = selectedDevice
+                            if (target == null || !target.hasPermission) {
                                 scope.launch {
-                                    isBridgeBusy = true
-                                    val res = if (activeDoc != null) {
-                                        val bytes = withContext(Dispatchers.IO) {
-                                            runCatching {
-                                                context.contentResolver.openInputStream(activeDoc.uri)
-                                                    ?.use { it.readBytes() }
-                                            }.getOrNull()
-                                        }
-                                        if (bytes == null || bytes.isEmpty()) {
-                                            usbManager.appendLog("ERROR: Unable to read bytes from ${activeDoc.displayName}")
-                                            TransferResult(
-                                                false, 0, 0, 0, 0L,
-                                                "Failed to read selected file.",
-                                                TransferOutcome.BRIDGE_FAILED
-                                            )
-                                        } else {
-                                            bridgeClient.submitJob(
-                                                rawEndpoint = bridgeUrl,
-                                                protocol = bridgeProtocol,
-                                                documentBytes = bytes,
-                                                documentName = activeDoc.displayName,
-                                                mimeType = activeDoc.mimeType
-                                            )
-                                        }
-                                    } else {
-                                        val testBytes = bridgeClient.buildPlainTextTestJob()
-                                        bridgeClient.submitJob(
-                                            rawEndpoint = bridgeUrl,
-                                            protocol = bridgeProtocol,
-                                            documentBytes = testBytes,
-                                            documentName = "OTG-Print-Test.txt",
-                                            mimeType = "text/plain"
+                                    snackbarHostState.showSnackbar(strings.connectPrinterFirst)
+                                }
+                                return@Button
+                            }
+                            scope.launch {
+                                val res = if (activeDoc != null) {
+                                    val bytes = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            context.contentResolver.openInputStream(activeDoc.uri)
+                                                ?.use { it.readBytes() }
+                                        }.getOrNull()
+                                    }
+                                    if (bytes == null || bytes.isEmpty()) {
+                                        usbManager.appendLog("ERROR: Unable to read bytes from ${activeDoc.displayName}")
+                                        TransferResult(
+                                            false, 0, 0, 0, 0L,
+                                            "Failed to read selected file.",
+                                            TransferOutcome.USB_TRANSFER_FAILED
                                         )
-                                    }
-                                    isBridgeBusy = false
-                                    lastTransferResult = res
-                                    snackbarHostState.showSnackbar(res.message)
-                                }
-                            } else {
-                                val target = selectedDevice
-                                if (target == null || !target.hasPermission) {
-                                    scope.launch {
-                                        snackbarHostState.showSnackbar(strings.connectPrinterFirst)
-                                    }
-                                    return@Button
-                                }
-                                scope.launch {
-                                    val res = if (activeDoc != null) {
-                                        val bytes = withContext(Dispatchers.IO) {
-                                            runCatching {
-                                                context.contentResolver.openInputStream(activeDoc.uri)
-                                                    ?.use { it.readBytes() }
-                                            }.getOrNull()
-                                        }
-                                        if (bytes == null || bytes.isEmpty()) {
-                                            usbManager.appendLog("ERROR: Unable to read bytes from ${activeDoc.displayName}")
-                                            TransferResult(
-                                                false, 0, 0, 0, 0L,
-                                                "Failed to read selected file.",
-                                                TransferOutcome.USB_TRANSFER_FAILED
-                                            )
-                                        } else {
-                                            usbManager.sendBulkOut(
-                                                deviceInfo = target,
-                                                payload = bytes,
-                                                label = "File:${activeDoc.displayName}",
-                                                allowHostBasedRawProbe = allowHostRawProbe
-                                            )
-                                        }
                                     } else {
-                                        val testPayload = usbManager.buildEscPosTestPage(target)
                                         usbManager.sendBulkOut(
                                             deviceInfo = target,
-                                            payload = testPayload,
-                                            label = "ESC/POS Test Page",
+                                            payload = bytes,
+                                            label = "File:${activeDoc.displayName}",
                                             allowHostBasedRawProbe = allowHostRawProbe
                                         )
                                     }
-                                    lastTransferResult = res
-                                    snackbarHostState.showSnackbar(res.message)
+                                } else {
+                                    val testPayload = usbManager.buildEscPosTestPage(target)
+                                    usbManager.sendBulkOut(
+                                        deviceInfo = target,
+                                        payload = testPayload,
+                                        label = "ESC/POS Test Page",
+                                        allowHostBasedRawProbe = allowHostRawProbe
+                                    )
                                 }
+                                lastTransferResult = res
+                                snackbarHostState.showSnackbar(res.message)
                             }
                         },
                         enabled = canPrimaryPrint,
@@ -1027,7 +769,7 @@ fun MainScreen(
                             .fillMaxWidth()
                             .height(48.dp)
                     ) {
-                        if (isBusy) {
+                        if (isTransferring) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(18.dp),
                                 strokeWidth = 2.dp,
@@ -1043,11 +785,7 @@ fun MainScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (connectionMode == ConnectionMode.LAN_BRIDGE) {
-                                    strings.printViaBridgeButton
-                                } else {
-                                    strings.printButton
-                                },
+                                text = strings.printButton,
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold
                             )
@@ -1056,12 +794,6 @@ fun MainScreen(
 
                     Text(
                         text = when {
-                            connectionMode == ConnectionMode.LAN_BRIDGE && bridgeUrl.isBlank() ->
-                                strings.enterBridgeUrlFirst
-                            connectionMode == ConnectionMode.LAN_BRIDGE && activeDoc != null ->
-                                strings.printDocHint(activeDoc.displayName)
-                            connectionMode == ConnectionMode.LAN_BRIDGE ->
-                                strings.printBridgeTestFallbackHint
                             !usbReady -> strings.connectPrinterFirst
                             isHostBasedBlocked -> strings.canonPrintBlockedHint
                             activeDoc != null -> strings.printDocHint(activeDoc.displayName)
@@ -1075,19 +807,13 @@ fun MainScreen(
 
                     lastTransferResult?.let { result ->
                         val (bgColor, fgColor, icon) = when (result.outcome) {
-                            TransferOutcome.BRIDGE_JOB_ACCEPTED -> Triple(
-                                MaterialTheme.colorScheme.secondaryContainer,
-                                MaterialTheme.colorScheme.onSecondaryContainer,
-                                Icons.Default.CheckCircle
-                            )
                             TransferOutcome.USB_BYTES_DELIVERED_ONLY -> Triple(
                                 MaterialTheme.colorScheme.tertiaryContainer,
                                 MaterialTheme.colorScheme.onTertiaryContainer,
                                 Icons.Default.Info
                             )
                             TransferOutcome.USB_TRANSFER_BLOCKED_HOST_BASED,
-                            TransferOutcome.USB_TRANSFER_FAILED,
-                            TransferOutcome.BRIDGE_FAILED -> Triple(
+                            TransferOutcome.USB_TRANSFER_FAILED -> Triple(
                                 MaterialTheme.colorScheme.errorContainer,
                                 MaterialTheme.colorScheme.onErrorContainer,
                                 Icons.Default.Warning
@@ -1120,7 +846,7 @@ fun MainScreen(
 
                     HorizontalDivider()
 
-                    // Collapsible Advanced / Raw ESC-POS & USB Diagnostics section
+                    // Collapsible Advanced / Raw ESC-POS & IEEE 1284 / Bulk-IN Diagnostics
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1166,7 +892,7 @@ fun MainScreen(
                                         snackbarHostState.showSnackbar(probe.message)
                                     }
                                 },
-                                enabled = !isBusy && usbReady,
+                                enabled = !isTransferring && usbReady,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Icon(
@@ -1203,7 +929,7 @@ fun MainScreen(
                                 }
                             }
 
-                            val rawUsbAllowed = !isBusy && usbReady &&
+                            val rawUsbAllowed = !isTransferring && usbReady &&
                                 (selectedDevice?.isCanonHostBased != true || allowHostRawProbe)
 
                             FilledTonalButton(

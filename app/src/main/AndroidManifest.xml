@@ -2,14 +2,11 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!--
-        Offline-first privacy guarantee:
-        - ZERO ads, analytics, billing, telemetry, or storage permissions.
-        - INTERNET permission is used ONLY when the user explicitly triggers the optional
-          local LAN IPP / CUPS / Print-Bridge fallback (e.g., for host-based Canon CAPT/UFR-II printers).
+        100% Offline USB OTG-only privacy guarantee:
+        - ZERO internet, network, ads, analytics, billing, telemetry, or storage permissions.
         - File selection uses Android Storage Access Framework (ACTION_OPEN_DOCUMENT).
         - USB OTG access uses runtime UsbManager permission (PendingIntent.FLAG_MUTABLE).
     -->
-    <uses-permission android:name="android.permission.INTERNET" />
 
     <!--
         Declared required="false" so the universal APK can be sideloaded on any Android phone,
@@ -24,7 +21,6 @@
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
-        android:networkSecurityConfig="@xml/network_security_config"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.UniversalPrint">
