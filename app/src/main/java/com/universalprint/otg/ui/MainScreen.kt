@@ -109,6 +109,15 @@ enum class AppLanguage {
     BN
 }
 
+data class IncomingSharePayload(
+    val uri: Uri?,
+    val mimeType: String?,
+    val sharedText: String?,
+    val sharedSubject: String?,
+    val sourceAction: String,
+    val receivedAtMs: Long
+)
+
 private data class UiStrings(
     val appTitle: String,
     val printerCardTitle: String,
@@ -129,6 +138,7 @@ private data class UiStrings(
     val pickFileButton: String,
     val noFileSelected: String,
     val clearFile: String,
+    val sharedLoadedSnackbar: (String) -> String,
     val renderingPreview: String,
     val pageCounter: (Int, Int) -> String,
     val printCardTitle: String,
@@ -175,8 +185,9 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         canonNoticeBody = "Canon LBP6030/6030B/6018L (CAPT/UFR-II-LT) cannot print directly over Android USB OTG without a host driver. Raw PDF or ESC/POS bytes sent to Bulk-Out EP 0x01 will not render pages. IEEE 1284 & Bulk-IN diagnostics remain available under Advanced.",
         documentCardTitle = "Document",
         pickFileButton = "Pick PDF / JPG / PNG",
-        noFileSelected = "No file selected (uses offline SAF, zero storage permissions).",
+        noFileSelected = "No file selected (pick via SAF or Share/Open from WhatsApp, Files, Drive).",
         clearFile = "Clear",
+        sharedLoadedSnackbar = { name -> "Loaded: $name" },
         renderingPreview = "Loading preview...",
         pageCounter = { current, total -> "Page $current / $total" },
         printCardTitle = "Print",
@@ -222,8 +233,9 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
         canonNoticeBody = "Canon LBP6030/6030B/6018L (CAPT/UFR-II-LT) প্রিন্টারে হোস্ট ড্রাইভার ছাড়া Android USB OTG দিয়ে সরাসরি প্রিন্ট করা যায় না। Bulk-Out EP 0x01 এ raw PDF বা ESC/POS পাঠালে পেজ প্রিন্ট হবে না। Advanced সেকশন থেকে IEEE 1284 ও Bulk-IN ডায়াগনস্টিক চালানো যাবে।",
         documentCardTitle = "ডকুমেন্ট",
         pickFileButton = "PDF / JPG / PNG বাছুন",
-        noFileSelected = "কোনো ফাইল বাছা হয়নি (অফলাইন SAF, স্টোরেজ পারমিশন লাগে না)।",
+        noFileSelected = "কোনো ফাইল বাছা হয়নি (SAF বা WhatsApp/Files/Drive থেকে Share/Open করুন)।",
         clearFile = "মুছুন",
+        sharedLoadedSnackbar = { name -> "লোড হয়েছে: $name" },
         renderingPreview = "প্রিভিউ লোড হচ্ছে...",
         pageCounter = { current, total -> "পৃষ্ঠা $current / $total" },
         printCardTitle = "প্রিন্ট",
@@ -253,18 +265,25 @@ private fun stringsFor(lang: AppLanguage): UiStrings = when (lang) {
 }
 
 private data class PickedDocument(
-    val uri: Uri,
+    val uri: Uri?,
     val displayName: String,
     val mimeType: String,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val inlineText: String? = null
 ) {
     val isPdf: Boolean
         get() = mimeType.equals("application/pdf", ignoreCase = true) ||
             displayName.endsWith(".pdf", ignoreCase = true)
+
+    val isText: Boolean
+        get() = inlineText != null ||
+            mimeType.startsWith("text/", ignoreCase = true) ||
+            displayName.endsWith(".txt", ignoreCase = true)
 }
 
 private data class PreviewRenderResult(
     val bitmap: Bitmap?,
+    val textPreview: String?,
     val pageCount: Int,
     val error: String?
 )
@@ -274,7 +293,8 @@ private data class PreviewRenderResult(
 fun MainScreen(
     usbManager: UsbOtgPrinterManager,
     language: AppLanguage,
-    onToggleLanguage: () -> Unit
+    onToggleLanguage: () -> Unit,
+    incomingShare: IncomingSharePayload? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -294,6 +314,7 @@ fun MainScreen(
     var currentPageIndex by remember { mutableIntStateOf(0) }
     var pdfPageCount by remember { mutableIntStateOf(0) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var previewText by remember { mutableStateOf<String?>(null) }
     var isRenderingPreview by remember { mutableStateOf(false) }
     var previewError by remember { mutableStateOf<String?>(null) }
 
@@ -308,15 +329,54 @@ fun MainScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
-            val doc = readPickedDocumentMetadata(context, uri)
+            val doc = readPickedDocumentMetadata(context, uri, fallbackMime = null)
             pickedDoc = doc
             currentPageIndex = 0
             pdfPageCount = 0
             previewBitmap = null
+            previewText = null
             previewError = null
             usbManager.appendLog(
                 "SAF picked: ${doc.displayName} (mime=${doc.mimeType}, size=${formatBytes(doc.sizeBytes)})"
             )
+        }
+    }
+
+    // Handle files/text arriving from Android Share (ACTION_SEND) or Open-With (ACTION_VIEW)
+    LaunchedEffect(incomingShare) {
+        val share = incomingShare ?: return@LaunchedEffect
+        val doc = when {
+            share.uri != null -> readPickedDocumentMetadata(
+                context = context,
+                uri = share.uri,
+                fallbackMime = share.mimeType
+            )
+            !share.sharedText.isNullOrBlank() -> {
+                val textBytes = share.sharedText.toByteArray(Charsets.UTF_8)
+                val title = share.sharedSubject?.trim()?.takeIf { it.isNotEmpty() } ?: "Shared Text.txt"
+                PickedDocument(
+                    uri = null,
+                    displayName = title,
+                    mimeType = "text/plain",
+                    sizeBytes = textBytes.size.toLong(),
+                    inlineText = share.sharedText
+                )
+            }
+            else -> null
+        }
+
+        if (doc != null) {
+            pickedDoc = doc
+            currentPageIndex = 0
+            pdfPageCount = 0
+            previewBitmap = null
+            previewText = null
+            previewError = null
+            usbManager.appendLog(
+                "Loaded from ${share.sourceAction}: ${doc.displayName} " +
+                    "(mime=${doc.mimeType}, size=${formatBytes(doc.sizeBytes)})"
+            )
+            snackbarHostState.showSnackbar(strings.sharedLoadedSnackbar(doc.displayName))
         }
     }
 
@@ -326,14 +386,16 @@ fun MainScreen(
         previewError = null
 
         val rendered = withContext(Dispatchers.IO) {
-            if (doc.isPdf) {
-                renderPdfPage(context, doc.uri, currentPageIndex)
-            } else {
-                renderImagePreview(context, doc.uri)
+            when {
+                doc.isText -> renderTextPreview(context, doc)
+                doc.isPdf && doc.uri != null -> renderPdfPage(context, doc.uri, currentPageIndex)
+                doc.uri != null -> renderImagePreview(context, doc.uri)
+                else -> PreviewRenderResult(null, null, 0, "No readable source for document.")
             }
         }
 
         previewBitmap = rendered.bitmap
+        previewText = rendered.textPreview
         pdfPageCount = rendered.pageCount
         previewError = rendered.error
         isRenderingPreview = false
@@ -349,6 +411,8 @@ fun MainScreen(
             usbManager.appendLog(
                 "Image preview decoded (${rendered.bitmap.width}x${rendered.bitmap.height}px)"
             )
+        } else if (rendered.textPreview != null) {
+            usbManager.appendLog("Text preview loaded (${rendered.textPreview.length} chars)")
         }
     }
 
@@ -552,6 +616,7 @@ fun MainScreen(
                                 onClick = {
                                     pickedDoc = null
                                     previewBitmap = null
+                                    previewText = null
                                     pdfPageCount = 0
                                     currentPageIndex = 0
                                     previewError = null
@@ -572,7 +637,7 @@ fun MainScreen(
                     OutlinedButton(
                         onClick = {
                             safLauncher.launch(
-                                arrayOf("application/pdf", "image/jpeg", "image/png")
+                                arrayOf("application/pdf", "image/jpeg", "image/png", "text/plain")
                             )
                         },
                         modifier = Modifier.fillMaxWidth()
@@ -619,7 +684,7 @@ fun MainScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 160.dp, max = 300.dp)
+                                .heightIn(min = 120.dp, max = 300.dp)
                                 .background(
                                     color = Color(0xFFECEFF1),
                                     shape = RoundedCornerShape(10.dp)
@@ -648,6 +713,23 @@ fun MainScreen(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.error
                                     )
+                                }
+
+                                previewText != null -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 260.dp)
+                                            .verticalScroll(rememberScrollState())
+                                            .padding(4.dp)
+                                    ) {
+                                        Text(
+                                            text = previewText ?: "",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = Color(0xFF1C242B)
+                                        )
+                                    }
                                 }
 
                                 previewBitmap != null -> {
@@ -731,10 +813,16 @@ fun MainScreen(
                             scope.launch {
                                 val res = if (activeDoc != null) {
                                     val bytes = withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            context.contentResolver.openInputStream(activeDoc.uri)
-                                                ?.use { it.readBytes() }
-                                        }.getOrNull()
+                                        when {
+                                            activeDoc.inlineText != null -> {
+                                                (activeDoc.inlineText + "\n\n\n").toByteArray(Charsets.UTF_8)
+                                            }
+                                            activeDoc.uri != null -> runCatching {
+                                                context.contentResolver.openInputStream(activeDoc.uri)
+                                                    ?.use { it.readBytes() }
+                                            }.getOrNull()
+                                            else -> null
+                                        }
                                     }
                                     if (bytes == null || bytes.isEmpty()) {
                                         usbManager.appendLog("ERROR: Unable to read bytes from ${activeDoc.displayName}")
@@ -877,7 +965,6 @@ fun MainScreen(
                             modifier = Modifier.padding(top = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            // Read-only USB diagnostic probe (IEEE 1284 + Port Status + Bulk-IN EP 0x82)
                             OutlinedButton(
                                 onClick = {
                                     val target = selectedDevice
@@ -1292,7 +1379,11 @@ private fun StatusPill(
     }
 }
 
-private fun readPickedDocumentMetadata(context: Context, uri: Uri): PickedDocument {
+private fun readPickedDocumentMetadata(
+    context: Context,
+    uri: Uri,
+    fallbackMime: String?
+): PickedDocument {
     var name = uri.lastPathSegment ?: "document"
     var size = -1L
     runCatching {
@@ -1315,28 +1406,51 @@ private fun readPickedDocumentMetadata(context: Context, uri: Uri): PickedDocume
             }
         }
     }
-    val mime = context.contentResolver.getType(uri) ?: when {
-        name.endsWith(".pdf", ignoreCase = true) -> "application/pdf"
-        name.endsWith(".png", ignoreCase = true) -> "image/png"
-        else -> "image/jpeg"
-    }
+    val resolvedMime = context.contentResolver.getType(uri)
+        ?: fallbackMime?.takeIf { !it.endsWith("/*") }
+        ?: when {
+            name.endsWith(".pdf", ignoreCase = true) -> "application/pdf"
+            name.endsWith(".png", ignoreCase = true) -> "image/png"
+            name.endsWith(".txt", ignoreCase = true) -> "text/plain"
+            else -> fallbackMime ?: "image/jpeg"
+        }
     return PickedDocument(
         uri = uri,
         displayName = name,
-        mimeType = mime,
+        mimeType = resolvedMime,
         sizeBytes = size
     )
+}
+
+private fun renderTextPreview(context: Context, doc: PickedDocument): PreviewRenderResult {
+    return try {
+        val text = doc.inlineText ?: doc.uri?.let { uri ->
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val buf = ByteArray(8192)
+                val read = stream.read(buf)
+                if (read > 0) String(buf, 0, read, Charsets.UTF_8) else ""
+            }
+        }
+        if (text.isNullOrEmpty()) {
+            PreviewRenderResult(null, null, 0, "Text file is empty.")
+        } else {
+            val preview = if (text.length > 4000) text.take(4000) + "\n..." else text
+            PreviewRenderResult(bitmap = null, textPreview = preview, pageCount = 1, error = null)
+        }
+    } catch (e: Exception) {
+        PreviewRenderResult(null, null, 0, "Text read error: ${e.javaClass.simpleName}: ${e.message}")
+    }
 }
 
 private fun renderPdfPage(context: Context, uri: Uri, pageIndex: Int): PreviewRenderResult {
     return try {
         val pfd = context.contentResolver.openFileDescriptor(uri, "r")
-            ?: return PreviewRenderResult(null, 0, "Could not open PDF file descriptor.")
+            ?: return PreviewRenderResult(null, null, 0, "Could not open PDF file descriptor.")
         pfd.use { descriptor ->
             PdfRenderer(descriptor).use { renderer ->
                 val count = renderer.pageCount
                 if (count <= 0) {
-                    return PreviewRenderResult(null, 0, "PDF has 0 pages.")
+                    return PreviewRenderResult(null, null, 0, "PDF has 0 pages.")
                 }
                 val safeIndex = pageIndex.coerceIn(0, count - 1)
                 renderer.openPage(safeIndex).use { page ->
@@ -1363,13 +1477,14 @@ private fun renderPdfPage(context: Context, uri: Uri, pageIndex: Int): PreviewRe
                         null,
                         PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY
                     )
-                    PreviewRenderResult(bitmap = bitmap, pageCount = count, error = null)
+                    PreviewRenderResult(bitmap = bitmap, textPreview = null, pageCount = count, error = null)
                 }
             }
         }
     } catch (e: Exception) {
         PreviewRenderResult(
             bitmap = null,
+            textPreview = null,
             pageCount = 0,
             error = "PDF render error: ${e.javaClass.simpleName}: ${e.message}"
         )
@@ -1395,13 +1510,14 @@ private fun renderImagePreview(context: Context, uri: Uri): PreviewRenderResult 
         }
 
         if (bitmap == null) {
-            PreviewRenderResult(null, 1, "Failed to decode image preview.")
+            PreviewRenderResult(null, null, 1, "Failed to decode image preview.")
         } else {
-            PreviewRenderResult(bitmap, 1, null)
+            PreviewRenderResult(bitmap, null, 1, null)
         }
     } catch (e: Exception) {
         PreviewRenderResult(
             bitmap = null,
+            textPreview = null,
             pageCount = 0,
             error = "Image decode error: ${e.javaClass.simpleName}: ${e.message}"
         )

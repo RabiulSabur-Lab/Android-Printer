@@ -2,6 +2,7 @@ package com.universalprint.otg
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -19,7 +20,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.IntentCompat
 import com.universalprint.otg.ui.AppLanguage
+import com.universalprint.otg.ui.IncomingSharePayload
 import com.universalprint.otg.ui.MainScreen
 import com.universalprint.otg.usb.UsbOtgPrinterManager
 
@@ -27,6 +30,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var usbPrinterManager: UsbOtgPrinterManager
     private var currentLanguage by mutableStateOf(AppLanguage.EN)
+    private var incomingShare by mutableStateOf<IncomingSharePayload?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -36,14 +40,15 @@ class MainActivity : ComponentActivity() {
         usbPrinterManager = UsbOtgPrinterManager(this)
         usbPrinterManager.registerReceivers()
         usbPrinterManager.scanDevices(logDetails = true)
-        usbPrinterManager.handleAttachedIntent(intent)
+        handleIncomingIntent(intent)
 
         setContent {
             UniversalPrintTheme {
                 MainScreen(
                     usbManager = usbPrinterManager,
                     language = currentLanguage,
-                    onToggleLanguage = { toggleLanguage() }
+                    onToggleLanguage = { toggleLanguage() },
+                    incomingShare = incomingShare
                 )
             }
         }
@@ -52,7 +57,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        usbPrinterManager.handleAttachedIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onDestroy() {
@@ -60,6 +65,58 @@ class MainActivity : ComponentActivity() {
             usbPrinterManager.unregisterReceivers()
         }
         super.onDestroy()
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        usbPrinterManager.handleAttachedIntent(intent)
+
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val streamUri = IntentCompat.getParcelableExtra(
+                    intent,
+                    Intent.EXTRA_STREAM,
+                    Uri::class.java
+                ) ?: extractFirstClipUri(intent)
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                val sharedSubject = intent.getStringExtra(Intent.EXTRA_SUBJECT)
+                if (streamUri != null || !sharedText.isNullOrBlank()) {
+                    incomingShare = IncomingSharePayload(
+                        uri = streamUri,
+                        mimeType = intent.type,
+                        sharedText = sharedText,
+                        sharedSubject = sharedSubject,
+                        sourceAction = Intent.ACTION_SEND,
+                        receivedAtMs = System.currentTimeMillis()
+                    )
+                    usbPrinterManager.appendLog(
+                        "Incoming ACTION_SEND: mime=${intent.type ?: "unknown"}, uri=${streamUri ?: "inline-text"}"
+                    )
+                }
+            }
+
+            Intent.ACTION_VIEW -> {
+                val viewUri = intent.data ?: extractFirstClipUri(intent)
+                if (viewUri != null) {
+                    incomingShare = IncomingSharePayload(
+                        uri = viewUri,
+                        mimeType = intent.type,
+                        sharedText = null,
+                        sharedSubject = null,
+                        sourceAction = Intent.ACTION_VIEW,
+                        receivedAtMs = System.currentTimeMillis()
+                    )
+                    usbPrinterManager.appendLog(
+                        "Incoming ACTION_VIEW: mime=${intent.type ?: "unknown"}, uri=$viewUri"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun extractFirstClipUri(intent: Intent): Uri? {
+        val clip = intent.clipData ?: return null
+        return if (clip.itemCount > 0) clip.getItemAt(0).uri else null
     }
 
     private fun loadSavedLanguage(): AppLanguage {
